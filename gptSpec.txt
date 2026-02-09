@@ -1,0 +1,342 @@
+Below is a **nuts-and-bolts implementation plan** that gets you from Crown raw EEG → **GPU features (CUDA/cuFFT)** → **CUDA particle sim + OpenGL render**, with a **neurofeedback loop** that people can learn to control.
+
+I’m going to assume:
+
+* Crown streaming over Wi-Fi via the official SDK
+* Visualizer is a local desktop app (Windows or Linux)
+* You want **real-time** (60+ FPS) and “particles flowing in space”
+
+Where I cite Neurosity specifics: Crown raw is **256 Hz**, raw epochs are **16 samples every ~62.5 ms**, and the epoch includes info like channel names and notch frequency. ([docs.neurosity.co][1])
+
+---
+
+## 0) High-level architecture
+
+**Process A (Node.js):** Connect to Crown, subscribe to `brainwaves("raw")`, forward epochs over UDP to localhost.
+**Process B (C++/CUDA/OpenGL):** Receive UDP → ring buffer → GPU preprocessing + features → map features to particle sim params → render.
+
+Why split? Node handles auth + device reliably; C++/CUDA stays lean for realtime.
+
+---
+
+## 1) Crown ingest (Node.js → UDP)
+
+### 1.1 Install and authenticate
+
+Neurosity documents raw brainwaves streaming and that Crown raw emits epochs of **16 samples**. ([docs.neurosity.co][1])
+
+**`ingest.js`**
+
+```js
+import dgram from "dgram";
+import { Neurosity } from "@neurosity/sdk";
+
+const DEVICE_ID = process.env.NEUROSITY_DEVICE_ID;
+const EMAIL = process.env.NEUROSITY_EMAIL;
+const PASSWORD = process.env.NEUROSITY_PASSWORD;
+
+const PORT = 9001;
+const HOST = "127.0.0.1";
+const sock = dgram.createSocket("udp4");
+
+const neurosity = new Neurosity({ deviceId: DEVICE_ID });
+
+await neurosity.login({ email: EMAIL, password: PASSWORD });
+
+console.log("Logged in. Subscribing to raw EEG…");
+
+// Crown raw: epochs of 16 samples, approx every 62.5ms. :contentReference[oaicite:2]{index=2}
+neurosity.brainwaves("raw").subscribe((epoch) => {
+  // epoch typically looks like:
+  // { data: number[][], info: { channelNames: string[], samplingRate: number, notchFrequency: number, startTime: number } }
+  const payload = Buffer.from(JSON.stringify(epoch));
+  sock.send(payload, PORT, HOST);
+});
+```
+
+Run:
+
+```bash
+npm i @neurosity/sdk
+NEUROSITY_DEVICE_ID=... NEUROSITY_EMAIL=... NEUROSITY_PASSWORD=... node ingest.js
+```
+
+### 1.2 Notes on payload shape & rate
+
+* Crown raw is **256 Hz**, and each event is **16 samples** → ~16/256 = **62.5 ms per epoch**. ([docs.neurosity.co][1])
+* Crown has **8 EEG channels** (CP3, C3, F5, PO3, PO4, F6, C4, CP4). ([neurosity.co][2])
+
+---
+
+## 2) Desktop visualizer skeleton (C++/OpenGL/CUDA)
+
+### 2.1 Dependencies
+
+Pick one build setup:
+
+**Windows**
+
+* Visual Studio + CUDA Toolkit
+* vcpkg for: GLFW, GLAD, glm (optional)
+
+**Linux**
+
+* CMake + CUDA Toolkit
+* apt/pacman for GLFW, plus glad as source
+
+### 2.2 Project structure
+
+```
+crown_particles/
+  CMakeLists.txt
+  src/
+    main.cpp
+    udp_receiver.cpp/h
+    ringbuffer.h
+    cuda_particles.cu
+    cuda_eeg_features.cu
+    shaders/point.vert, point.frag
+```
+
+---
+
+## 3) UDP receiver + ring buffer (real-time safe)
+
+### 3.1 Don’t parse JSON on the render thread
+
+Parsing JSON in your render loop will introduce jitter. Do:
+
+* UDP thread receives packet bytes
+* Parse JSON on that thread (or better: change Node to send a compact binary format later)
+* Write samples into a lock-free-ish ring buffer
+
+### 3.2 Ring buffer shape
+
+You want a contiguous float buffer sized by a time window used for FFT:
+
+* samplingRate = 256 Hz ([docs.neurosity.co][1])
+* choose FFT window = 1 second (256 samples) or 2 seconds (512)
+* update features every 250 ms (64 samples)
+
+A simple ring buffer per channel:
+
+* `float eeg[8][RING]` with `RING = 2048` or so
+* atomic write index
+
+---
+
+## 4) GPU preprocessing (CUDA)
+
+Raw EEG is small; you *can* do CPU filtering, but since you explicitly want CUDA, here’s the GPU approach.
+
+### 4.1 Filtering
+
+At minimum:
+
+* **Bandpass** 1–45 Hz
+* **Notch** at epoch.info.notchFrequency if present (typically 50/60). ([docs.neurosity.co][1])
+
+Practical implementation:
+
+* Use **IIR biquad filters** per channel on GPU.
+* Maintain filter state per channel (2–4 floats per biquad).
+* Process samples as they arrive (batch of 16).
+
+Kernel: `filterKernel<<<...>>>(samples_in, samples_out, states, biquadCoeffs)`
+
+### 4.2 Normalization (stabilizes visuals)
+
+Compute running mean/std per channel over the last N samples (e.g., 2–5 seconds).
+
+* Either Welford update on GPU or CPU
+* Then z-score: `(x - mean)/std`
+
+This reduces “visuals explode when electrode contact shifts”.
+
+---
+
+## 5) Feature extraction (CUDA + cuFFT)
+
+You have two options:
+
+### Option 5A (fastest to build): use Neurosity’s computed streams
+
+Neurosity can emit `psd` or `powerByBand` at ~4 Hz (already computed). ([docs.neurosity.co][3])
+If you’re OK with “raw + provided PSD,” you can still ingest raw for legitimacy, but drive visuals from `powerByBand`. This is the quickest route to a controllable demo.
+
+### Option 5B (pure raw → your GPU features): cuFFT band power
+
+If you want full control:
+
+**Window**
+
+* 1 second window (256 samples) with Hann window
+* Overlap 75% (update every 64 samples)
+
+**Steps**
+
+1. copy latest 256 samples × 8 channels to GPU
+2. apply Hann window
+3. cuFFT R2C for each channel
+4. compute power spectrum `P[k] = re^2 + im^2`
+5. sum bins into bands:
+
+   * theta 4–8
+   * alpha 8–12
+   * beta 13–30
+   * gamma 30–45 (keep modest; consumer EEG gamma is noisy)
+
+**Output features**
+
+* `alpha_post = mean(alpha power of PO3, PO4)`
+* `beta_front = mean(beta power of F5, F6)`
+* `engagement = beta_front / (alpha_post + eps)` (or other ratio)
+* smooth each feature with EMA
+
+---
+
+## 6) Make it intentionally controllable (neurofeedback loop)
+
+This is what makes the demo feel real.
+
+### 6.1 Calibration (2 minutes)
+
+On app start:
+
+1. **Baseline calm** (eyes closed, breathe) 30–60s
+2. **Baseline active** (mental math / count backward by 7) 30–60s
+
+For each control feature, store:
+
+* mean and std for each condition
+
+Then normalize live values:
+
+* `z = (value - mean_calm) / std_calm`
+* clamp to [-3, 3], map to [0, 1]
+
+This makes “control” consistent across days and people.
+
+### 6.2 Smoothing and hysteresis
+
+* EMA with time constant ~0.5–1.0s
+* Optional hysteresis so small changes don’t flip states
+
+---
+
+## 7) CUDA particle simulation (the “flowing in space” part)
+
+### 7.1 Choose a field-based flow (looks great, stable)
+
+Instead of random acceleration, use a **3D vector field**:
+
+* Base field = curl noise or a few analytic vortices
+* Add **attractors** / **repulsors** that change strength with EEG features
+* Integrate particles with semi-implicit Euler
+
+Per particle:
+
+* position `p`
+* velocity `v`
+* life / age
+* optional color seed
+
+### 7.2 Map EEG → sim parameters (recommended mapping)
+
+Use 2–3 controls max:
+
+* **Calm / alpha (posterior)** → coherence & viscosity
+
+  * high alpha: lower turbulence, stronger alignment, smoother arcs
+* **Active / beta (frontal)** → turbulence & emission rate
+
+  * high beta: more curl noise strength, more branching, higher speed
+* **Signal quality** → gate intensity (if poor, fade or slow)
+
+Crown channels and sampling rate are as documented. ([neurosity.co][2])
+
+### 7.3 CUDA/OpenGL interop (the standard pattern)
+
+1. Create an OpenGL VBO for positions (and maybe color)
+2. Register with CUDA (once)
+3. Each frame:
+
+   * Map VBO → CUDA pointer
+   * Run kernel to update positions/velocities
+   * Unmap
+   * Draw GL_POINTS (or instanced billboards)
+
+This gives you “million particles at 120 FPS” on most RTX cards.
+
+---
+
+## 8) Rendering tricks that scream “mind-driven”
+
+* **Motion trails**: render to an offscreen framebuffer and blend previous frame
+* **Depth fog**: map z to brightness
+* **Flow lines**: use velocity to stretch particles into short line segments
+* **Attractor geometry**: show faint torus/spiral volumes whose radius changes with alpha
+
+---
+
+## 9) Reliability: artifact handling & “don’t lie with visuals”
+
+Raw EEG is sensitive to:
+
+* blinks
+* jaw clench
+* head motion
+
+So add:
+
+* A “spike detector” (broadband energy jump) → temporarily dampen effect
+* A “contact confidence” indicator; if bad, reduce gain instead of showing chaos
+
+(Neurosity provides signal-quality concepts in their docs; you can also infer from variance spikes and saturation.) ([docs.neurosity.co][4])
+
+---
+
+## 10) Upgrade path: binary packets (worth it after it works)
+
+JSON-over-UDP is fine for first success, but once it works:
+
+* Switch Node → binary:
+
+  * header: timestamp (uint64), samplingRate (uint16), nChannels (uint8), nSamples (uint8=16)
+  * float32 samples: `[ch0_s0..s15][ch1_s0..s15]...`
+* That makes the receiver simple and fast.
+
+---
+
+## A “reference implementation” checklist
+
+If you want a working first version quickly, build in this exact order:
+
+1. **Node raw → UDP** confirmed
+2. C++ app receives UDP and graphs one channel (sanity)
+3. Add CUDA particle sim with a dummy slider controlling turbulence
+4. Add GPU bandpower extraction (or use `powerByBand` stream first) ([docs.neurosity.co][3])
+5. Wire alpha/beta → those same turbulence sliders
+6. Add calibration + smoothing
+7. Polish visuals
+
+---
+
+## If you tell me your OS + preferred stack, I’ll drop a “starter template”
+
+I can paste:
+
+* a CMake project skeleton,
+* a minimal CUDA-OpenGL interop particle loop,
+* and the cuFFT bandpower kernels (windowing + bin-summing)
+
+Just answer with:
+
+* **Windows or Linux?**
+* **OpenGL or Vulkan?** (OpenGL is simplest)
+* **Do you want to compute PSD yourself (cuFFT) or start with Neurosity `powerByBand`/`psd` first?** ([docs.neurosity.co][3])
+
+[1]: https://docs.neurosity.co/docs/api/brainwaves?utm_source=chatgpt.com "Brainwaves"
+[2]: https://neurosity.co/faq?utm_source=chatgpt.com "FAQ - Frequently Asked Questions"
+[3]: https://docs.neurosity.co/docs/reference/classes/neurosity/?utm_source=chatgpt.com "Neurosity SDK"
+[4]: https://docs.neurosity.co/docs/overview/?utm_source=chatgpt.com "Neurosity SDK"

@@ -1,0 +1,31 @@
+#pragma once
+
+#include <vector>
+
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+using Vec3 = float3;
+#else
+struct Vec3 {
+  float x;
+  float y;
+  float z;
+};
+#endif
+
+#ifdef USE_CUDA
+void update_particles_gpu(Vec3 *d_pos, Vec3 *d_vel, int count, float dt,
+                          float alpha_gain, float beta_gain, bool river_mode,
+                          float speedScale, float dampScale, float noiseScale,
+                          float noiseAmp, float noiseRandomness, float directionality,
+                          float noiseResponsiveness, float noiseTime,
+                          cudaStream_t stream = nullptr);
+#endif
+
+void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
+                          float dt, float alpha_gain, float beta_gain,
+                          bool river_mode, float speedScale = 1.0f,
+                          float dampScale = 1.0f, float noiseResolution = 1.0f,
+                          float noiseAmp = 1.0f, float noiseRandomness = 1.0f,
+                          float directionality = 0.0f, float noiseResponsiveness = 1.0f,
+                          float noiseTime = 0.0f);

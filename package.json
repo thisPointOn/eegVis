@@ -1,0 +1,27 @@
+{
+  "name": "eeg-vis",
+  "version": "1.0.0",
+  "description": "EEG-Driven Generative Visualization System using Neurosity Crown",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "electron:dev": "concurrently \"vite\" \"electron .\"",
+    "electron:build": "vite build && electron-builder",
+    "ingest": "node ingest.js"
+  },
+  "dependencies": {
+    "@neurosity/sdk": "^6.5.0",
+    "regl": "^2.1.0",
+    "rxjs": "^7.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "concurrently": "^8.2.2",
+    "electron": "^28.1.0",
+    "electron-builder": "^24.9.1",
+    "typescript": "^5.3.3",
+    "vite": "^5.0.11"
+  }
+}
