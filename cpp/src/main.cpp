@@ -123,6 +123,7 @@ int main() {
   bool historyDirty = true;
   bool prevGpuTrails = useGpuTrails;
   bool showNoiseBehind = false;
+  bool showParticles = true;
   RingBuffer buffer(channels, capacity);
 
   UdpConfig cfg;
@@ -653,6 +654,7 @@ int main() {
     ImGui::Checkbox("GPU river points (no trails)", &useGpuRiverPoints);
     ImGui::Checkbox("GPU trails (instanced)", &useGpuTrails);
     ImGui::Checkbox("Show noise behind particles", &showNoiseBehind);
+    ImGui::Checkbox("Show particles", &showParticles);
     {
       float histF = static_cast<float>(historyLength);
       float histMin = 4.0f, histMax = 32.0f;
@@ -898,7 +900,7 @@ int main() {
         app.draw_overlay(buckets[b].size(), buckets[b].data(), intensity, intensity, intensity, alpha);
       }
     }
-    if (renderParticles) {
+    if (renderParticles && showParticles) {
       bool trailsActive = useGpuTrails && currentHistoryLength > 1;
       if (trailsActive != prevGpuTrails) {
         historyDirty = true;
@@ -985,7 +987,7 @@ int main() {
       // background already cleared
     }
 #else
-    if (renderParticles) {
+    if (renderParticles && showParticles) {
       app.draw(particleCount, positions.data());
     }
 #endif
