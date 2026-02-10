@@ -26,16 +26,26 @@ float value_noise3(float x, float y, float z) {
   float zi = floorf(z);
   float xf = x - xi;
   float yf = y - yi;
+  float zf = z - zi;
   auto fade = [](float t) { return t * t * (3.0f - 2.0f * t); };
   float u = fade(xf);
   float v = fade(yf);
-  float n00 = hash3(xi, yi, zi);
-  float n10 = hash3(xi + 1.0f, yi, zi);
-  float n01 = hash3(xi, yi + 1.0f, zi);
-  float n11 = hash3(xi + 1.0f, yi + 1.0f, zi);
-  float nx0 = n00 * (1.0f - u) + n10 * u;
-  float nx1 = n01 * (1.0f - u) + n11 * u;
-  return nx0 * (1.0f - v) + nx1 * v;
+  float w = fade(zf);
+  float n000 = hash3(xi, yi, zi);
+  float n100 = hash3(xi + 1.0f, yi, zi);
+  float n010 = hash3(xi, yi + 1.0f, zi);
+  float n110 = hash3(xi + 1.0f, yi + 1.0f, zi);
+  float nx00 = n000 * (1.0f - u) + n100 * u;
+  float nx10 = n010 * (1.0f - u) + n110 * u;
+  float slice0 = nx00 * (1.0f - v) + nx10 * v;
+  float n001 = hash3(xi, yi, zi + 1.0f);
+  float n101 = hash3(xi + 1.0f, yi, zi + 1.0f);
+  float n011 = hash3(xi, yi + 1.0f, zi + 1.0f);
+  float n111 = hash3(xi + 1.0f, yi + 1.0f, zi + 1.0f);
+  float nx01 = n001 * (1.0f - u) + n101 * u;
+  float nx11 = n011 * (1.0f - u) + n111 * u;
+  float slice1 = nx01 * (1.0f - v) + nx11 * v;
+  return slice0 * (1.0f - w) + slice1 * w;
 }
 float fbm_noise3(float x, float y, float z, int octaves = 4) {
   float sum = 0.0f, norm = 0.0f, amp = 1.0f, freq = 1.0f;
@@ -91,15 +101,20 @@ int main() {
   float userDirectionality = 0.0f;
   float userNoiseResponsiveness = 0.091f;
   float userNoiseFade = 0.015f;
-  float userNoiseFadeSpeed = 0.001f;
+  int userNoiseOctaves = 4;
   bool showNoiseMap = true;
   int trailSegments = 6;
-  float noiseTime = 0.0f;
+  float noiseTime = 0.0f;    // z-coordinate through 3D noise field; controls field evolution
+  float colorBoost = 1.5f;
+  float brightnessMin = 0.2f, brightnessMax = 10.0f;
+  float manualAlpha = 1.0f;
+  float alphaMin = 0.1f, alphaMax = 10.0f;
   float noisePreviewContrast = 3.714f;
   int particleCount = 8000;
   int desiredParticleCount = particleCount;
-  bool useGpuRiverPoints = false;
-  bool useGpuTrails = false;
+  bool useGpuRiverPoints = true;
+  bool useGpuTrails = true;
+  bool eegControlsEnabled = true;
   float controlPanelWidth = 300.0f; // updated from window size each frame
   int historyLength = 16;
   int currentHistoryLength = historyLength;
@@ -198,6 +213,36 @@ int main() {
   float alpha_gain = 0.0f;
   float beta_gain = 0.0f;
   float red_noise = 0.0f;
+  // Smoothed EEG-derived controls.
+  auto smooth_val = [](float prev, float x) {
+    return prev + 0.03f * (x - prev);
+  };
+  float calm = 0.0f, focus = 0.0f, instability = 0.0f, activation = 0.0f;
+  struct ParamSet {
+    float noiseResolution;
+    float noiseResponsiveness;
+    float noiseFade;
+    float particleSpeed;
+    float speedRandomness;
+    float dampingScale;
+    float downwardBias;
+    float noiseMapContrast;
+  };
+  ParamSet simParams{userNoiseScale, userNoiseResponsiveness, userNoiseFade,
+                     userSpeedScale, userSpeedJitter, userDampScale, userDirectionality, noisePreviewContrast};
+  float wCalm = 0.0f, wFocused = 0.0f, wStable = 1.0f, wUnfocused = 0.0f;
+  // Slider ranges (live; used for EEG normalization).
+  float speedMin = 0.1f, speedMax = 6.0f;
+  float dampingMin = 0.1f, dampingMax = 2.5f;
+  float noiseResMin = 0.1f, noiseResMax = 8.0f;
+  float noiseRandMin = 0.0f, noiseRandMax = 6.0f;
+  float noiseRespMin = 0.0f, noiseRespMax = 3.0f;
+  float noiseFadeMin = 0.0f, noiseFadeMax = 2.0f;
+  float noiseContrastMin = 0.1f, noiseContrastMax = 4.0f;
+  float speedJitterMin = 0.0f, speedJitterMax = 3.0f;
+  float biasMin = 0.0f, biasMax = 10.0f;
+  float countMin = 500.0f, countMax = 20000.0f;
+  float trailMin = 3.0f, trailMax = 32.0f;
 
   // Calibration accumulators
   enum class CalState { Calm, Active, Done };
@@ -221,8 +266,9 @@ int main() {
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - lastTime).count();
     lastTime = now;
-    float fadeSpeed = std::clamp(userNoiseFadeSpeed, 0.0f, 2.0f);
-    noiseTime += dt * 0.1f * fadeSpeed;
+    // Noise fade controls how fast the 3D noise field evolves (z-axis movement).
+    float fadeRate = std::clamp(userNoiseFade, 0.0f, 2.0f);
+    noiseTime += dt * 0.05f * fadeRate;
     historyHead = static_cast<int>(frameIndex % static_cast<size_t>(std::max(1, currentHistoryLength)));
     ++frameIndex;
     // Resize particles if requested.
@@ -430,7 +476,89 @@ int main() {
                   << " | calState: " << static_cast<int>(calState)
                   << " | artifactGate: " << artifactGate << std::endl;
       }
+
+      // EEG → motion/color mapping (smoothed).
+      float calmRaw = std::clamp(alpha_gain / 3.0f, 0.0f, 1.0f);
+      float focusRaw = std::clamp(beta_gain / 3.0f, 0.0f, 1.0f);
+      float instabilityRaw = std::clamp(spike * 0.5f, 0.0f, 1.0f);
+      float activationRaw = std::clamp(beta_gain / (alpha_gain + 1e-3f), 0.0f, 1.0f);
+      calm = smooth_val(calm, calmRaw);
+      focus = smooth_val(focus, focusRaw);
+      instability = smooth_val(instability, instabilityRaw);
+      activation = smooth_val(activation, activationRaw);
+
+      wStable =
+          (1.0f - instability) * 0.7f +
+          calm * 0.3f;
+      wCalm =
+          calm *
+          (1.0f - instability) *
+          (1.0f - activation * 0.5f);
+      wFocused =
+          focus *
+          (1.0f - instability) *
+          (1.0f - calm * 0.2f);
+      wUnfocused =
+          instability *
+          (1.0f - focus * 0.4f);
+      float sumW = wStable + wCalm + wFocused + wUnfocused + 1e-6f;
+      wStable /= sumW;
+      wCalm /= sumW;
+      wFocused /= sumW;
+      wUnfocused /= sumW;
+
+      ParamSet stable{0.8f, 0.20f, 0.0f, 0.45f, 0.0f, 1.8f, 0.04f, 3.7f};
+      ParamSet calmP{0.6f, 0.25f, 0.0f, 0.30f, 0.0f, 2.2f, 0.03f, 3.6f};
+      ParamSet focused{1.0f, 0.35f, 0.0f, 0.70f, 0.0f, 1.4f, 0.06f, 3.7f};
+      ParamSet unfocused{4.5f, 0.80f, 0.60f, 1.10f, 0.50f, 0.6f, 0.02f, 3.7f};
+      ParamSet target{
+          wStable * stable.noiseResolution + wCalm * calmP.noiseResolution + wFocused * focused.noiseResolution + wUnfocused * unfocused.noiseResolution,
+          wStable * stable.noiseResponsiveness + wCalm * calmP.noiseResponsiveness + wFocused * focused.noiseResponsiveness + wUnfocused * unfocused.noiseResponsiveness,
+          wStable * stable.noiseFade + wCalm * calmP.noiseFade + wFocused * focused.noiseFade + wUnfocused * unfocused.noiseFade,
+          wStable * stable.particleSpeed + wCalm * calmP.particleSpeed + wFocused * focused.particleSpeed + wUnfocused * unfocused.particleSpeed,
+          wStable * stable.speedRandomness + wCalm * calmP.speedRandomness + wFocused * focused.speedRandomness + wUnfocused * unfocused.speedRandomness,
+          wStable * stable.dampingScale + wCalm * calmP.dampingScale + wFocused * focused.dampingScale + wUnfocused * unfocused.dampingScale,
+          wStable * stable.downwardBias + wCalm * calmP.downwardBias + wFocused * focused.downwardBias + wUnfocused * unfocused.downwardBias,
+          wStable * stable.noiseMapContrast + wCalm * calmP.noiseMapContrast + wFocused * focused.noiseMapContrast + wUnfocused * unfocused.noiseMapContrast};
+      if (eegControlsEnabled) {
+        auto clamp_to_range = [](float v, float minv, float maxv) {
+          float norm = (v - minv) / std::max(1e-5f, maxv - minv);
+          norm = std::clamp(norm, 0.0f, 1.0f);
+          return minv + norm * (maxv - minv);
+        };
+        auto blend_param = [](float current, float target) {
+          return current + 0.02f * (target - current);
+        };
+        simParams.noiseResolution = blend_param(simParams.noiseResolution, clamp_to_range(target.noiseResolution, noiseResMin, noiseResMax));
+        simParams.noiseResponsiveness = blend_param(simParams.noiseResponsiveness, clamp_to_range(target.noiseResponsiveness, noiseRespMin, noiseRespMax));
+        simParams.noiseFade = blend_param(simParams.noiseFade, clamp_to_range(target.noiseFade, noiseFadeMin, noiseFadeMax));
+        simParams.particleSpeed = blend_param(simParams.particleSpeed, clamp_to_range(target.particleSpeed, speedMin, speedMax));
+        simParams.speedRandomness = blend_param(simParams.speedRandomness, clamp_to_range(target.speedRandomness, speedJitterMin, speedJitterMax));
+        simParams.dampingScale = blend_param(simParams.dampingScale, clamp_to_range(target.dampingScale, dampingMin, dampingMax));
+        simParams.downwardBias = blend_param(simParams.downwardBias, clamp_to_range(target.downwardBias, biasMin, biasMax));
+        simParams.noiseMapContrast = blend_param(simParams.noiseMapContrast, clamp_to_range(target.noiseMapContrast, noiseContrastMin, noiseContrastMax));
+
+        // Apply smoothed params into the live controls.
+        userNoiseScale = simParams.noiseResolution;
+        userNoiseResponsiveness = simParams.noiseResponsiveness;
+        userNoiseFade = simParams.noiseFade;
+        userSpeedScale = simParams.particleSpeed;
+        userSpeedJitter = simParams.speedRandomness;
+        userDampScale = simParams.dampingScale;
+        userDirectionality = simParams.downwardBias;
+        noisePreviewContrast = simParams.noiseMapContrast;
+      } else {
+        // When EEG control is off, fix weights to stable and leave sliders untouched.
+        wCalm = 0.0f; wFocused = 0.0f; wUnfocused = 0.0f; wStable = 1.0f;
+        activation = 0.0f;
+      }
+
     }
+
+    // Update color weights every frame so slider changes take effect immediately.
+#ifdef USE_OPENGL
+    app.set_color_weights(wCalm, wFocused, wStable, wUnfocused, activation, colorBoost, manualAlpha);
+#endif
 
 #ifdef USE_OPENGL
     // Keyboard shortcuts as fallback UI when buttons not visible.
@@ -499,18 +627,7 @@ int main() {
       }
       ImGui::PopID();
     };
-    static float speedMin = 0.1f, speedMax = 6.0f;
-    static float dampingMin = 0.1f, dampingMax = 2.5f;
-    static float noiseResMin = 0.1f, noiseResMax = 8.0f;
-    static float noiseRandMin = 0.0f, noiseRandMax = 6.0f;
-    static float noiseRespMin = 0.0f, noiseRespMax = 3.0f;
-    static float noiseFadeMin = 0.0f, noiseFadeMax = 1.0f;
-    static float noiseFadeSpeedMin = 0.0f, noiseFadeSpeedMax = 2.0f;
-    static float noiseContrastMin = 0.1f, noiseContrastMax = 4.0f;
-    static float speedJitterMin = 0.0f, speedJitterMax = 3.0f;
-    static float biasMin = 0.0f, biasMax = 10.0f;
-    static float countMin = 500.0f, countMax = 20000.0f;
-    static float trailMin = 3.0f, trailMax = 32.0f;
+    ImGui::Checkbox("EEG drives controls", &eegControlsEnabled);
     slider_with_range("Particle speed", userSpeedScale, speedMin, speedMax, "%.4f");
     slider_with_range("Min speed", userSpeedMin, speedMin, speedMax, "%.4f");
     slider_with_range("Max speed", userSpeedMax, speedMin, speedMax, "%.4f");
@@ -521,9 +638,11 @@ int main() {
     slider_with_range("Noise randomness", userNoiseRandomness, noiseRandMin, noiseRandMax, "%.4f");
     slider_with_range("Noise responsiveness", userNoiseResponsiveness, noiseRespMin, noiseRespMax, "%.4f");
     slider_with_range("Noise fade", userNoiseFade, noiseFadeMin, noiseFadeMax, "%.4f");
-    slider_with_range("Noise fade speed", userNoiseFadeSpeed, noiseFadeSpeedMin, noiseFadeSpeedMax, "%.4f");
+    ImGui::SliderInt("Noise detail", &userNoiseOctaves, 1, 8);
     slider_with_range("Noise map contrast", noisePreviewContrast, noiseContrastMin, noiseContrastMax, "%.4f");
     slider_with_range("Downward bias (top to bottom)", userDirectionality, biasMin, biasMax, "%.4f");
+    slider_with_range("Visual brightness", colorBoost, brightnessMin, brightnessMax, "%.3f");
+    slider_with_range("Particle alpha", manualAlpha, alphaMin, alphaMax, "%.3f");
     {
       float countF = static_cast<float>(desiredParticleCount);
       slider_with_range("Particle count", countF, countMin, countMax, "%.0f");
@@ -574,16 +693,8 @@ int main() {
           float worldScale = std::max(0.1f, userNoiseScale);
           float v = fbm_noise3(px * worldScale,
                                py * worldScale,
-                               noiseTime * 0.5f);
-          float target = std::clamp(v, 0.0f, 1.0f);
-          size_t idx = static_cast<size_t>(y * N + x);
-          float prev = noiseGrid[idx];
-          float fadeRate = std::clamp(userNoiseFade, 0.0f, 1.0f);
-          // Minimal smoothing so preview matches flow more closely.
-          float lerp = fadeRate * 0.05f;
-          float blended = (fadeRate > 0.0f) ? prev * (1.0f - lerp) + target * lerp : target;
-          noiseGrid[idx] = blended;
-          float vis = std::clamp((blended - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
+                               noiseTime, userNoiseOctaves);
+          float vis = std::clamp((v - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
           ImU32 col = ImGui::GetColorU32(ImVec4(vis, vis, vis, 1.0f));
           ImVec2 a = ImVec2(start.x + x * cell, start.y + y * cell);
           ImVec2 b = ImVec2(start.x + (x + 1) * cell, start.y + (y + 1) * cell);
@@ -632,10 +743,12 @@ int main() {
       }
     }
     if (gpu_ok) {
+      float coherence = std::clamp(0.60f * wFocused + 0.50f * wStable + 0.35f * wCalm - 0.80f * wUnfocused, 0.0f, 1.0f);
+      float microAmt = std::clamp(0.80f * wUnfocused + 0.40f * instability, 0.0f, 1.0f);
       update_particles_gpu(mappedPos, d_vel, particleCount, dt, alpha_gain, beta_gain,
                            river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
-                           noiseTime, d_respawn);
+                           noiseTime, coherence, microAmt, userNoiseOctaves, d_respawn);
       cudaError_t err = cudaPeekAtLastError();
       if (err != cudaSuccess) {
         std::cerr << "CUDA particle update error: " << cudaGetErrorString(err)
@@ -715,10 +828,12 @@ int main() {
     }
     if (!gpu_ok) {
 #endif
+      float coherence = std::clamp(0.60f * wFocused + 0.50f * wStable + 0.35f * wCalm - 0.80f * wUnfocused, 0.0f, 1.0f);
+      float microAmt = std::clamp(0.80f * wUnfocused + 0.40f * instability, 0.0f, 1.0f);
       update_particles_cpu(positions, velocities, dt, alpha_gain, beta_gain,
                            river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
-                           noiseTime);
+                           noiseTime, coherence, microAmt, userNoiseOctaves);
 #ifdef USE_OPENGL
       if (useGpuTrails && app.history_buffer()) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, app.history_buffer());
@@ -768,7 +883,7 @@ int main() {
         for (int x = 0; x < N; ++x) {
           float px = (static_cast<float>(x) / (N - 1) - 0.5f) * 2.0f;
           float py = (static_cast<float>(y) / (N - 1) - 0.5f) * 2.0f;
-          float v = fbm_noise3(px * worldScale, py * worldScale, noiseTime * 0.5f);
+          float v = fbm_noise3(px * worldScale, py * worldScale, noiseTime, userNoiseOctaves);
           float vis = std::clamp((v - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
           int bin = std::min(bins - 1, static_cast<int>(vis * static_cast<float>(bins)));
           buckets[bin].push_back(Vec3{px, py, 0.0f});
@@ -777,8 +892,10 @@ int main() {
       for (int b = 0; b < bins; ++b) {
         if (buckets[b].empty()) continue;
         float intensity = (static_cast<float>(b) + 0.5f) / static_cast<float>(bins);
+        // Apply noise map contrast to background for visibility.
+        intensity = std::clamp((intensity - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
         float alpha = 0.14f + 0.22f * intensity;
-        app.draw(buckets[b].size(), buckets[b].data(), intensity, intensity, intensity, alpha);
+        app.draw_overlay(buckets[b].size(), buckets[b].data(), intensity, intensity, intensity, alpha);
       }
     }
     if (renderParticles) {

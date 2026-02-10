@@ -7,11 +7,12 @@ void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
                           bool river_mode, float speedScale, float dampScale,
                           float noiseResolution, float noiseRandomness, float directionality,
                           float noiseResponsiveness, float noiseTime,
+                          float coherence, float microAmount,
+                          int noiseOctaves,
                           unsigned char *respawnFlags) {
   auto value_noise = [](float x, float y, float z) {
     auto frac = [](float v) { return v - floorf(v); };
     auto hash = [&](float xi, float yi, float zi) {
-      // Simple integer hash with sine scramble.
       float n = sinf(xi * 17.0f + yi * 59.0f + zi * 113.0f) * 43758.5453f;
       return frac(n);
     };
@@ -20,23 +21,33 @@ void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
     float zi = floorf(z);
     float xf = x - xi;
     float yf = y - yi;
+    float zf = z - zi;
     auto fade = [](float t) { return t * t * (3.0f - 2.0f * t); };
     float u = fade(xf);
     float v = fade(yf);
-    float n00 = hash(xi, yi, zi);
-    float n10 = hash(xi + 1.0f, yi, zi);
-    float n01 = hash(xi, yi + 1.0f, zi);
-    float n11 = hash(xi + 1.0f, yi + 1.0f, zi);
-    float nx0 = n00 * (1.0f - u) + n10 * u;
-    float nx1 = n01 * (1.0f - u) + n11 * u;
-    return nx0 * (1.0f - v) + nx1 * v;
+    float w = fade(zf);
+    float n000 = hash(xi, yi, zi);
+    float n100 = hash(xi + 1.0f, yi, zi);
+    float n010 = hash(xi, yi + 1.0f, zi);
+    float n110 = hash(xi + 1.0f, yi + 1.0f, zi);
+    float nx00 = n000 * (1.0f - u) + n100 * u;
+    float nx10 = n010 * (1.0f - u) + n110 * u;
+    float slice0 = nx00 * (1.0f - v) + nx10 * v;
+    float n001 = hash(xi, yi, zi + 1.0f);
+    float n101 = hash(xi + 1.0f, yi, zi + 1.0f);
+    float n011 = hash(xi, yi + 1.0f, zi + 1.0f);
+    float n111 = hash(xi + 1.0f, yi + 1.0f, zi + 1.0f);
+    float nx01 = n001 * (1.0f - u) + n101 * u;
+    float nx11 = n011 * (1.0f - u) + n111 * u;
+    float slice1 = nx01 * (1.0f - v) + nx11 * v;
+    return slice0 * (1.0f - w) + slice1 * w;
   };
   auto fbm_noise = [&](float x, float y, float z) {
     float sum = 0.0f;
     float ampOct = 1.0f;
     float freqOct = 1.0f;
     float norm = 0.0f;
-    for (int o = 0; o < 4; ++o) {
+    for (int o = 0; o < noiseOctaves; ++o) {
       sum += ampOct * value_noise(x * freqOct, y * freqOct, z * freqOct);
       norm += ampOct;
       ampOct *= 0.5f;
@@ -51,21 +62,46 @@ void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
   const float randomness = fmaxf(0.0f, noiseRandomness);
   const float biasY = -directionality * 0.005f * speedScale;
   const float turnGain = fmaxf(0.0f, noiseResponsiveness);
+  auto flow_dir_curl = [&](float x, float y, float t, float f) {
+    const float eps = 0.01f;
+    auto sample = [&](float sx, float sy) {
+      return fbm_noise(sx * f, sy * f, t);
+    };
+    float nx = sample(x + eps, y) - sample(x - eps, y);
+    float ny = sample(x, y + eps) - sample(x, y - eps);
+    float cx = ny;
+    float cy = -nx;
+    float len = sqrtf(cx * cx + cy * cy) + 1e-6f;
+    return std::pair<float, float>(cx / len, cy / len);
+  };
   float t_accum = noiseTime;
   for (size_t i = 0; i < pos.size(); ++i) {
     float tPhase = noiseTime * (0.5f + randomness);
-    auto sample = [&](float x, float y) { return fbm_noise(x * freq, y * freq, tPhase); };
-    const float eps = 0.01f;
-    float nx = sample(pos[i].x + eps, pos[i].y) - sample(pos[i].x - eps, pos[i].y);
-    float ny = sample(pos[i].x, pos[i].y + eps) - sample(pos[i].x, pos[i].y - eps);
-    float curlx = ny;
-    float curly = -nx;
-    float len = sqrtf(curlx * curlx + curly * curly) + 1e-6f;
-    curlx /= len;
-    curly /= len;
-    float dirScale = turnGain;
-    float fx = curlx * dirScale;
-    float fy = curly * dirScale;
+    auto raw = flow_dir_curl(pos[i].x, pos[i].y, tPhase, freq);
+    // Smoothed version via neighborhood average.
+    const float blur = 0.04f;
+    auto n1 = flow_dir_curl(pos[i].x + blur, pos[i].y, tPhase, freq);
+    auto n2 = flow_dir_curl(pos[i].x - blur, pos[i].y, tPhase, freq);
+    auto n3 = flow_dir_curl(pos[i].x, pos[i].y + blur, tPhase, freq);
+    auto n4 = flow_dir_curl(pos[i].x, pos[i].y - blur, tPhase, freq);
+    float sx = raw.first + n1.first + n2.first + n3.first + n4.first;
+    float sy = raw.second + n1.second + n2.second + n3.second + n4.second;
+    float slen = sqrtf(sx * sx + sy * sy) + 1e-6f;
+    sx /= slen; sy /= slen;
+    float coh = fminf(1.0f, fmaxf(0.0f, coherence));
+    float dirx = raw.first * (1.0f - coh) + sx * coh;
+    float diry = raw.second * (1.0f - coh) + sy * coh;
+    // Microstructure perturbation (higher-frequency curl noise).
+    float microFreq = freq * 4.0f;
+    auto micro = flow_dir_curl(pos[i].x, pos[i].y, noiseTime * 3.0f, microFreq);
+    float microAmt = fminf(1.0f, fmaxf(0.0f, microAmount));
+    dirx += microAmt * micro.first;
+    diry += microAmt * micro.second;
+    float dlen = sqrtf(dirx * dirx + diry * diry) + 1e-6f;
+    dirx = (dirx / dlen) * turnGain;
+    diry = (diry / dlen) * turnGain;
+    float fx = dirx;
+    float fy = diry;
     float speedStep = accel;
     // Direct position step (Shiffman-style) with blending of previous velocity.
     vel[i].x = vel[i].x * visc + fx * speedStep * (1.0f - visc);
@@ -101,23 +137,36 @@ __device__ inline float d_value_noise(float x, float y, float t) {
   float zi = floorf(t);
   float xf = x - xi;
   float yf = y - yi;
-  float n00 = d_hash(xi, yi, zi);
-  float n10 = d_hash(xi + 1.0f, yi, zi);
-  float n01 = d_hash(xi, yi + 1.0f, zi);
-  float n11 = d_hash(xi + 1.0f, yi + 1.0f, zi);
+  float zf = t - zi;
   auto fade = [](float t) { return t * t * (3.0f - 2.0f * t); };
   float u = fade(xf);
   float v = fade(yf);
-  float nx0 = n00 * (1.0f - u) + n10 * u;
-  float nx1 = n01 * (1.0f - u) + n11 * u;
-  return nx0 * (1.0f - v) + nx1 * v;
+  float w = fade(zf);
+  // Bilinear interpolation at z = zi
+  float n000 = d_hash(xi, yi, zi);
+  float n100 = d_hash(xi + 1.0f, yi, zi);
+  float n010 = d_hash(xi, yi + 1.0f, zi);
+  float n110 = d_hash(xi + 1.0f, yi + 1.0f, zi);
+  float nx00 = n000 * (1.0f - u) + n100 * u;
+  float nx10 = n010 * (1.0f - u) + n110 * u;
+  float slice0 = nx00 * (1.0f - v) + nx10 * v;
+  // Bilinear interpolation at z = zi + 1
+  float n001 = d_hash(xi, yi, zi + 1.0f);
+  float n101 = d_hash(xi + 1.0f, yi, zi + 1.0f);
+  float n011 = d_hash(xi, yi + 1.0f, zi + 1.0f);
+  float n111 = d_hash(xi + 1.0f, yi + 1.0f, zi + 1.0f);
+  float nx01 = n001 * (1.0f - u) + n101 * u;
+  float nx11 = n011 * (1.0f - u) + n111 * u;
+  float slice1 = nx01 * (1.0f - v) + nx11 * v;
+  // Trilinear: lerp between the two z-slices
+  return slice0 * (1.0f - w) + slice1 * w;
 }
-__device__ inline float d_fbm_noise(float x, float y, float z) {
+__device__ inline float d_fbm_noise(float x, float y, float z, int octaves = 4) {
   float sum = 0.0f;
   float ampOct = 1.0f;
   float freqOct = 1.0f;
   float norm = 0.0f;
-  for (int o = 0; o < 4; ++o) {
+  for (int o = 0; o < octaves; ++o) {
     sum += ampOct * d_value_noise(x * freqOct, y * freqOct, z * freqOct);
     norm += ampOct;
     ampOct *= 0.5f;
@@ -130,6 +179,8 @@ __global__ void particle_step(Vec3 *pos, Vec3 *vel, int count, float dt,
                               float visc, float accel, bool river_mode,
                               float freq, float randomness, float biasY,
                               float turnGain, float noiseTime,
+                              float coherence, float microAmount,
+                              int noiseOctaves,
                               unsigned char *respawnFlags) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
@@ -137,11 +188,40 @@ __global__ void particle_step(Vec3 *pos, Vec3 *vel, int count, float dt,
   Vec3 v = vel[i];
   float tPhase = noiseTime * (0.5f + randomness);
   const float eps = 0.01f;
-  auto sample = [&](float x, float y) { return d_fbm_noise(x * freq, y * freq, tPhase); };
-  float nx = sample(p.x + eps, p.y) - sample(p.x - eps, p.y);
-  float ny = sample(p.x, p.y + eps) - sample(p.x, p.y - eps);
-  float dirx = ny;
-  float diry = -nx;
+  auto flow_dir = [&](float x, float y, float f) {
+    float nx = d_fbm_noise(x + eps, y, tPhase, noiseOctaves) - d_fbm_noise(x - eps, y, tPhase, noiseOctaves);
+    float ny = d_fbm_noise(x, y + eps, tPhase, noiseOctaves) - d_fbm_noise(x, y - eps, tPhase, noiseOctaves);
+    float cx = ny;
+    float cy = -nx;
+    float len = sqrtf(cx * cx + cy * cy) + 1e-6f;
+    return make_float2(cx / len, cy / len);
+  };
+  auto raw = flow_dir(p.x * freq, p.y * freq, freq);
+  const float blur = 0.04f;
+  auto n1 = flow_dir((p.x + blur) * freq, p.y * freq, freq);
+  auto n2 = flow_dir((p.x - blur) * freq, p.y * freq, freq);
+  auto n3 = flow_dir(p.x * freq, (p.y + blur) * freq, freq);
+  auto n4 = flow_dir(p.x * freq, (p.y - blur) * freq, freq);
+  float sx = raw.x + n1.x + n2.x + n3.x + n4.x;
+  float sy = raw.y + n1.y + n2.y + n3.y + n4.y;
+  float slen = sqrtf(sx * sx + sy * sy) + 1e-6f;
+  sx /= slen; sy /= slen;
+  float coh = fminf(1.0f, fmaxf(0.0f, coherence));
+  float dirx = raw.x * (1.0f - coh) + sx * coh;
+  float diry = raw.y * (1.0f - coh) + sy * coh;
+  // Microstructure (higher-frequency curl noise).
+  float microFreq = freq * 4.0f;
+  float mx = d_fbm_noise(p.x * microFreq + eps, p.y * microFreq, noiseTime * 3.0f, noiseOctaves) -
+             d_fbm_noise(p.x * microFreq - eps, p.y * microFreq, noiseTime * 3.0f, noiseOctaves);
+  float my = d_fbm_noise(p.x * microFreq, p.y * microFreq + eps, noiseTime * 3.0f, noiseOctaves) -
+             d_fbm_noise(p.x * microFreq, p.y * microFreq - eps, noiseTime * 3.0f, noiseOctaves);
+  float mcx = my;
+  float mcy = -mx;
+  float mlen = sqrtf(mcx * mcx + mcy * mcy) + 1e-6f;
+  mcx /= mlen; mcy /= mlen;
+  float mAmt = fminf(1.0f, fmaxf(0.0f, microAmount));
+  dirx += mAmt * mcx;
+  diry += mAmt * mcy;
   float len = sqrtf(dirx * dirx + diry * diry) + 1e-6f;
   dirx = (dirx / len) * turnGain;
   diry = (diry / len) * turnGain;
@@ -173,12 +253,11 @@ void update_particles_gpu(Vec3 *d_pos, Vec3 *d_vel, int count, float dt,
                           float speedScale, float dampScale, float noiseScale,
                           float noiseRandomness, float directionality,
                           float noiseResponsiveness, float noiseTime,
+                          float coherence, float microAmount,
+                          int noiseOctaves,
                           unsigned char *respawnFlags,
                           cudaStream_t stream) {
-  const float baseVisc = river_mode ? 0.995f : 0.98f;
-  const float visc_pre = baseVisc - (river_mode ? 0.15f : 0.3f) * alpha_gain;
-  const float visc =
-      fminf(0.9999f, fmaxf(0.2f, 1.0f - (1.0f - visc_pre) * fmaxf(0.1f, dampScale)));
+  const float visc = fminf(0.99f, fmaxf(0.0f, dampScale));
   const float accelBase =
       (river_mode ? 0.4f : 0.5f) + beta_gain * (river_mode ? 2.0f : 1.5f);
   const float accel = accelBase * speedScale * speedScale;
@@ -191,7 +270,9 @@ void update_particles_gpu(Vec3 *d_pos, Vec3 *d_vel, int count, float dt,
   particle_step<<<blocks, threads, 0, stream>>>(d_pos, d_vel, count, dt, visc,
                                                 accel, river_mode, freq,
                                                 randomness, biasY, turnGain,
-                                                noiseTime, respawnFlags);
+                                                noiseTime, coherence, microAmount,
+                                                noiseOctaves,
+                                                respawnFlags);
 }
 
 __global__ void write_history_kernel(const Vec3 *pos, float4 *hist, HistoryConfig cfg,

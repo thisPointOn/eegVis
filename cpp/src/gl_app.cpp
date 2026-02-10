@@ -17,9 +17,41 @@ void main() {
 
 const char *fs_src = R"(#version 330 core
 uniform vec4 uColor;
+uniform vec4 uWeights;    // calm, focused, stable, unfocused
+uniform float uActivation;
+uniform float uColorBoost;
+uniform float uAlphaScale;
 out vec4 FragColor;
 void main() {
-  FragColor = uColor;
+  vec3 calmColor      = vec3(0.10, 0.45, 1.00);
+  vec3 focusedColor   = vec3(1.00, 0.85, 0.25);
+  vec3 stableColor    = vec3(0.55, 0.30, 1.00);
+  vec3 unfocusedColor = vec3(1.00, 0.20, 0.35);
+  float wsum = uWeights.x + uWeights.y + uWeights.z + uWeights.w;
+  vec4 w = (wsum > 1e-4) ? uWeights : vec4(0.0, 0.0, 1.0, 0.0); // default to stable if unset
+  vec3 base = w.x * calmColor +
+              w.y * focusedColor +
+              w.z * stableColor +
+              w.w * unfocusedColor;
+  float a = w.x, b = w.y, c = w.z, d = w.w;
+  float max1 = a, max2 = b;
+  if (max2 > max1) { float t = max1; max1 = max2; max2 = t; }
+  if (c > max1) { max2 = max1; max1 = c; }
+  else if (c > max2) { max2 = c; }
+  if (d > max1) { max2 = max1; max1 = d; }
+  else if (d > max2) { max2 = d; }
+  float wMax = max1;
+  float w2 = max2;
+  float confidence = clamp((wMax - w2) / 0.3, 0.0, 1.0);
+  float l = dot(base, vec3(0.2126, 0.7152, 0.0722));
+  vec3 gray = vec3(l);
+  vec3 color = mix(gray, base, mix(0.15, 1.0, confidence));
+  color *= mix(0.35, 1.0, uActivation);
+  float n = fract(sin(dot(gl_FragCoord.xy ,vec2(12.9898,78.233))) * 43758.5453);
+  color += (n - 0.5) * 0.08 * w.w;
+  color *= uColor.rgb;
+  color *= uColorBoost;
+  FragColor = vec4(color, uColor.a * uAlphaScale);
 })";
 
 const char *trail_vs = R"(#version 430 core
@@ -46,9 +78,41 @@ void main() {
 
 const char *trail_fs = R"(#version 430 core
 flat in vec4 vColor;
+uniform vec4 uWeights;    // calm, focused, stable, unfocused
+uniform float uActivation;
+uniform float uColorBoost;
+uniform float uAlphaScale;
 out vec4 FragColor;
 void main() {
-  FragColor = vColor;
+  vec3 calmColor      = vec3(0.10, 0.45, 1.00);
+  vec3 focusedColor   = vec3(1.00, 0.85, 0.25);
+  vec3 stableColor    = vec3(0.55, 0.30, 1.00);
+  vec3 unfocusedColor = vec3(1.00, 0.20, 0.35);
+  float wsum = uWeights.x + uWeights.y + uWeights.z + uWeights.w;
+  vec4 w = (wsum > 1e-4) ? uWeights : vec4(0.0, 0.0, 1.0, 0.0); // default stable tint
+  vec3 base = w.x * calmColor +
+              w.y * focusedColor +
+              w.z * stableColor +
+              w.w * unfocusedColor;
+  float a = w.x, b = w.y, c = w.z, d = w.w;
+  float max1 = a, max2 = b;
+  if (max2 > max1) { float t = max1; max1 = max2; max2 = t; }
+  if (c > max1) { max2 = max1; max1 = c; }
+  else if (c > max2) { max2 = c; }
+  if (d > max1) { max2 = max1; max1 = d; }
+  else if (d > max2) { max2 = d; }
+  float wMax = max1;
+  float w2 = max2;
+  float confidence = clamp((wMax - w2) / 0.3, 0.0, 1.0);
+  float l = dot(base, vec3(0.2126, 0.7152, 0.0722));
+  vec3 gray = vec3(l);
+  vec3 color = mix(gray, base, mix(0.15, 1.0, confidence));
+  color *= mix(0.35, 1.0, uActivation);
+  float n = fract(sin(dot(gl_FragCoord.xy ,vec2(12.9898,78.233))) * 43758.5453);
+  color += (n - 0.5) * 0.08 * uWeights.w;
+  color *= vColor.rgb;
+  color *= uColorBoost;
+  FragColor = vec4(color, vColor.a * uAlphaScale);
 })";
 
 unsigned int compile_shader(unsigned int type, const char *src) {
@@ -103,6 +167,7 @@ unsigned int make_trail_program(int &head_loc, int &k_loc, int &color_loc) {
   head_loc = glGetUniformLocation(prog, "uHead");
   k_loc = glGetUniformLocation(prog, "uK");
   color_loc = glGetUniformLocation(prog, "uColor");
+  // weight uniforms fetched in init_gl (trail_weights_loc_, trail_activation_loc_)
   return prog;
 }
 } // namespace
@@ -112,6 +177,7 @@ GLApp::GLApp(int width, int height) { init_gl(width, height); }
 GLApp::~GLApp() {
   if (prog_) glDeleteProgram(prog_);
   if (vbo_) glDeleteBuffers(1, &vbo_);
+  if (overlay_vbo_) glDeleteBuffers(1, &overlay_vbo_);
   if (vao_) glDeleteVertexArrays(1, &vao_);
   glfwTerminate();
 }
@@ -137,12 +203,24 @@ void GLApp::init_gl(int width, int height) {
   glViewport(0, 0, width, height);
   glDisable(GL_DEPTH_TEST);
   glEnable(GL_PROGRAM_POINT_SIZE);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glfwSetWindowUserPointer(win, this);
   glGenVertexArrays(1, &vao_);
   glGenBuffers(1, &vbo_);
+  glGenBuffers(1, &overlay_vbo_);
   prog_ = make_program();
   trail_prog_ = make_trail_program(trail_head_loc_, trail_k_loc_, trail_color_loc_);
   color_loc_ = glGetUniformLocation(prog_, "uColor");
+  weights_loc_ = glGetUniformLocation(prog_, "uWeights");
+  activation_loc_ = glGetUniformLocation(prog_, "uActivation");
+  colorboost_loc_ = glGetUniformLocation(prog_, "uColorBoost");
+  alpha_loc_ = glGetUniformLocation(prog_, "uAlphaScale");
+  // trail shader alpha uses per-vertex alpha scaled separately
+  trail_weights_loc_ = glGetUniformLocation(trail_prog_, "uWeights");
+  trail_activation_loc_ = glGetUniformLocation(trail_prog_, "uActivation");
+  trail_colorboost_loc_ = glGetUniformLocation(trail_prog_, "uColorBoost");
+  trail_alpha_loc_ = glGetUniformLocation(trail_prog_, "uAlphaScale");
   glGenBuffers(1, &history_ssbo_);
 }
 
@@ -186,8 +264,31 @@ void GLApp::draw(size_t count, const Vec3 *cpuData,
     glEnableVertexAttribArray(0);
     glUseProgram(prog_);
     if (color_loc_ >= 0) glUniform4f(color_loc_, r, g, b, a);
+    if (weights_loc_ >= 0) glUniform4f(weights_loc_, wCalm_, wFocused_, wStable_, wUnfocused_);
+    if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
+    if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
+    if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
     glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
   }
+}
+
+void GLApp::draw_overlay(size_t count, const Vec3 *cpuData,
+                         float r, float g, float b, float a) {
+  if (!cpuData || count == 0) return;
+  GLFWwindow *win = glfwGetCurrentContext();
+  if (!win) return;
+  glBindVertexArray(vao_);
+  glBindBuffer(GL_ARRAY_BUFFER, overlay_vbo_);
+  glBufferData(GL_ARRAY_BUFFER, count * sizeof(Vec3), cpuData, GL_DYNAMIC_DRAW);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vec3), (void *)0);
+  glEnableVertexAttribArray(0);
+  glUseProgram(prog_);
+  if (color_loc_ >= 0) glUniform4f(color_loc_, r, g, b, a);
+  if (weights_loc_ >= 0) glUniform4f(weights_loc_, wCalm_, wFocused_, wStable_, wUnfocused_);
+  if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
+  if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
+  if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
+  glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
 }
 
 void GLApp::draw_lines(size_t count, const Vec3 *cpuData, float width,
@@ -202,6 +303,10 @@ void GLApp::draw_lines(size_t count, const Vec3 *cpuData, float width,
     glEnableVertexAttribArray(0);
     glUseProgram(prog_);
     if (color_loc_ >= 0) glUniform4f(color_loc_, r, g, b, a);
+    if (weights_loc_ >= 0) glUniform4f(weights_loc_, wCalm_, wFocused_, wStable_, wUnfocused_);
+    if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
+    if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
+    if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
     glLineWidth(width);
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(count));
   }
@@ -219,7 +324,22 @@ void GLApp::draw_trails_instanced(size_t particleCount, int historyLen, int head
   if (trail_head_loc_ >= 0) glUniform1i(trail_head_loc_, head);
   if (trail_k_loc_ >= 0) glUniform1i(trail_k_loc_, historyLen);
   if (trail_color_loc_ >= 0) glUniform4f(trail_color_loc_, r, g, b, a);
+  if (trail_weights_loc_ >= 0) glUniform4f(trail_weights_loc_, wCalm_, wFocused_, wStable_, wUnfocused_);
+  if (trail_activation_loc_ >= 0) glUniform1f(trail_activation_loc_, activation_);
+  if (trail_colorboost_loc_ >= 0) glUniform1f(trail_colorboost_loc_, colorBoost_);
+  if (trail_alpha_loc_ >= 0) glUniform1f(trail_alpha_loc_, alphaScale_);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, history_ssbo_);
   glDrawArraysInstanced(GL_LINES, 0, 2, static_cast<GLsizei>(instances));
+}
+
+void GLApp::set_color_weights(float wCalm, float wFocused, float wStable, float wUnfocused,
+                              float activation, float colorBoost, float alphaScale) {
+  wCalm_ = wCalm;
+  wFocused_ = wFocused;
+  wStable_ = wStable;
+  wUnfocused_ = wUnfocused;
+  activation_ = activation;
+  colorBoost_ = colorBoost;
+  alphaScale_ = alphaScale;
 }
 #endif
