@@ -4,6 +4,7 @@
 #include "ring_buffer.h"
 #include "udp_receiver.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -11,6 +12,42 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <cfloat>
+
+namespace {
+inline float frac01(float v) { return v - floorf(v); }
+inline float hash3(float x, float y, float z) {
+  float n = sinf(x * 17.0f + y * 59.0f + z * 113.0f) * 43758.5453f;
+  return frac01(n);
+}
+float value_noise3(float x, float y, float z) {
+  float xi = floorf(x);
+  float yi = floorf(y);
+  float zi = floorf(z);
+  float xf = x - xi;
+  float yf = y - yi;
+  auto fade = [](float t) { return t * t * (3.0f - 2.0f * t); };
+  float u = fade(xf);
+  float v = fade(yf);
+  float n00 = hash3(xi, yi, zi);
+  float n10 = hash3(xi + 1.0f, yi, zi);
+  float n01 = hash3(xi, yi + 1.0f, zi);
+  float n11 = hash3(xi + 1.0f, yi + 1.0f, zi);
+  float nx0 = n00 * (1.0f - u) + n10 * u;
+  float nx1 = n01 * (1.0f - u) + n11 * u;
+  return nx0 * (1.0f - v) + nx1 * v;
+}
+float fbm_noise3(float x, float y, float z, int octaves = 4) {
+  float sum = 0.0f, norm = 0.0f, amp = 1.0f, freq = 1.0f;
+  for (int o = 0; o < octaves; ++o) {
+    sum += amp * value_noise3(x * freq, y * freq, z * freq);
+    norm += amp;
+    amp *= 0.5f;
+    freq *= 2.0f;
+  }
+  return norm > 0.0f ? sum / norm : 0.0f;
+}
+} // namespace
 
 #ifdef USE_OPENGL
 #define GLEW_NO_GLU
@@ -50,7 +87,6 @@ int main() {
   float userSpeedJitter = 0.493f;
   float userDampScale = 0.922f;
   float userNoiseScale = 2.105f;
-  float userNoiseAmplitude = 5.040f;
   float userNoiseRandomness = 0.153f;
   float userDirectionality = 0.0f;
   float userNoiseResponsiveness = 0.091f;
@@ -62,6 +98,16 @@ int main() {
   float noisePreviewContrast = 3.714f;
   int particleCount = 8000;
   int desiredParticleCount = particleCount;
+  bool useGpuRiverPoints = false;
+  bool useGpuTrails = false;
+  float controlPanelWidth = 300.0f; // updated from window size each frame
+  int historyLength = 16;
+  int currentHistoryLength = historyLength;
+  int historyHead = 0;
+  size_t frameIndex = 0;
+  bool historyDirty = true;
+  bool prevGpuTrails = useGpuTrails;
+  bool showNoiseBehind = false;
   RingBuffer buffer(channels, capacity);
 
   UdpConfig cfg;
@@ -86,6 +132,8 @@ int main() {
 #ifdef USE_CUDA
   Vec3 *d_pos = nullptr;
   Vec3 *d_vel = nullptr;
+  unsigned char *d_respawn = nullptr;
+  bool cudaInteropOk = true;
   if (!forceCpu) {
     cudaMalloc(&d_pos, particleCount * sizeof(Vec3));
     cudaMalloc(&d_vel, particleCount * sizeof(Vec3));
@@ -93,29 +141,34 @@ int main() {
                cudaMemcpyHostToDevice);
     cudaMemcpy(d_vel, velocities.data(), particleCount * sizeof(Vec3),
                cudaMemcpyHostToDevice);
+    cudaMalloc(&d_respawn, particleCount * sizeof(unsigned char));
+    cudaMemset(d_respawn, 0, particleCount * sizeof(unsigned char));
   }
 #endif
 
 #ifdef USE_OPENGL
   GLApp app(1280, 720);
   app.allocate_buffer(particleCount);
+  app.allocate_history(static_cast<size_t>(particleCount * historyLength));
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImGuiIO &io = ImGui::GetIO();
   (void)io;
   ImGui::StyleColorsDark();
   ImGui_ImplGlfw_InitForOpenGL(app.window(), true);
-  ImGui_ImplOpenGL3_Init("#version 330");
+  ImGui_ImplOpenGL3_Init("#version 430");
 #else
   GLApp app(0, 0);
 #endif
 
 #ifdef USE_CUDA
   cudaGraphicsResource *cudaVbo = nullptr;
+  cudaGraphicsResource *cudaHistory = nullptr;
   if (app.vbo() && !forceCpu) {
     if (cudaGraphicsGLRegisterBuffer(&cudaVbo, app.vbo(), cudaGraphicsMapFlagsWriteDiscard) != cudaSuccess) {
       std::cerr << "Failed to register VBO with CUDA, will use CPU path." << std::endl;
       cudaVbo = nullptr;
+      cudaInteropOk = false;
     } else {
       // Initialize VBO with starting positions so the first frame has valid data.
       cudaGraphicsMapResources(1, &cudaVbo, 0);
@@ -124,6 +177,13 @@ int main() {
       cudaGraphicsResourceGetMappedPointer(reinterpret_cast<void **>(&mappedInit), &mappedSize, cudaVbo);
       cudaMemcpy(mappedInit, positions.data(), particleCount * sizeof(Vec3), cudaMemcpyHostToDevice);
       cudaGraphicsUnmapResources(1, &cudaVbo, 0);
+    }
+  }
+  if (app.history_buffer() && !forceCpu) {
+    if (cudaGraphicsGLRegisterBuffer(&cudaHistory, app.history_buffer(), cudaGraphicsMapFlagsWriteDiscard) != cudaSuccess) {
+      std::cerr << "Failed to register history buffer with CUDA, history writes will use CPU." << std::endl;
+      cudaHistory = nullptr;
+      cudaInteropOk = false;
     }
   }
 #endif
@@ -157,32 +217,59 @@ int main() {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_Once);
 #endif
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - lastTime).count();
     lastTime = now;
-    float fadeRate = std::clamp(userNoiseFade, 0.0f, 1.0f);
     float fadeSpeed = std::clamp(userNoiseFadeSpeed, 0.0f, 2.0f);
     noiseTime += dt * 0.1f * fadeSpeed;
+    historyHead = static_cast<int>(frameIndex % static_cast<size_t>(std::max(1, currentHistoryLength)));
+    ++frameIndex;
     // Resize particles if requested.
-    if (desiredParticleCount != particleCount) {
+    if (desiredParticleCount != particleCount || historyLength != currentHistoryLength) {
       particleCount = desiredParticleCount;
+      currentHistoryLength = historyLength;
       initialize_particles(particleCount);
 #ifdef USE_OPENGL
       app.allocate_buffer(particleCount);
+      app.allocate_history(static_cast<size_t>(particleCount * historyLength));
 #endif
 #ifdef USE_CUDA
       if (d_pos) cudaFree(d_pos);
       if (d_vel) cudaFree(d_vel);
+      if (d_respawn) cudaFree(d_respawn);
       d_pos = nullptr;
       d_vel = nullptr;
+      d_respawn = nullptr;
+      cudaInteropOk = true;
       if (!forceCpu) {
         cudaMalloc(&d_pos, particleCount * sizeof(Vec3));
         cudaMalloc(&d_vel, particleCount * sizeof(Vec3));
+        cudaMalloc(&d_respawn, particleCount * sizeof(unsigned char));
         cudaMemcpy(d_pos, positions.data(), particleCount * sizeof(Vec3),
                    cudaMemcpyHostToDevice);
         cudaMemset(d_vel, 0, particleCount * sizeof(Vec3));
+        cudaMemset(d_respawn, 0, particleCount * sizeof(unsigned char));
+        if (cudaVbo) {
+          cudaGraphicsUnregisterResource(cudaVbo);
+          cudaVbo = nullptr;
+          if (cudaGraphicsGLRegisterBuffer(&cudaVbo, app.vbo(), cudaGraphicsMapFlagsWriteDiscard) != cudaSuccess) {
+            std::cerr << "Failed to register VBO with CUDA after resize, using CPU path." << std::endl;
+            cudaVbo = nullptr;
+            cudaInteropOk = false;
+          }
+        }
+        if (cudaHistory) {
+          cudaGraphicsUnregisterResource(cudaHistory);
+          cudaHistory = nullptr;
+        }
+        if (app.history_buffer()) {
+          if (cudaGraphicsGLRegisterBuffer(&cudaHistory, app.history_buffer(), cudaGraphicsMapFlagsWriteDiscard) != cudaSuccess) {
+            std::cerr << "Failed to register history buffer with CUDA after resize, history writes on CPU." << std::endl;
+            cudaHistory = nullptr;
+            cudaInteropOk = false;
+          }
+        }
         if (cudaVbo) {
           cudaGraphicsMapResources(1, &cudaVbo, 0);
           Vec3 *mappedInit = nullptr;
@@ -193,6 +280,9 @@ int main() {
         }
       }
 #endif
+      historyHead = 0;
+      frameIndex = 0;
+      historyDirty = true;
     }
     size_t written = buffer.write_count();
     bool river_mode = (visual == VisualMode::River);
@@ -208,7 +298,6 @@ int main() {
     }
     float dampScale = userDampScale;
     float noiseScale = userNoiseScale;
-    float noiseAmp = userNoiseAmplitude;
     float noiseRandomness = userNoiseRandomness;
     float noiseResponsiveness = userNoiseResponsiveness;
     float directionality = userDirectionality;
@@ -361,7 +450,18 @@ int main() {
 #endif
 
 #ifdef USE_OPENGL
-    ImGui::Begin("Controls");
+    ImGuiIO &imguiIO = ImGui::GetIO();
+    float uiMargin = 10.0f;
+    float uiWidth = controlPanelWidth;
+    float uiHeightControls = imguiIO.DisplaySize.y * 0.75f; // taller controls panel
+    float uiX = imguiIO.DisplaySize.x - uiWidth - uiMargin;
+    float uiY = uiMargin;
+
+    ImGui::SetNextWindowPos(ImVec2(uiX, uiY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(uiWidth, uiHeightControls), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 300.0f), ImVec2(800.0f, FLT_MAX));
+    ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_NoCollapse);
+    controlPanelWidth = ImGui::GetWindowSize().x;
     if (ImGui::Button("Particles")) mode = ViewMode::Particles;
     ImGui::SameLine();
     if (ImGui::Button("Scopes")) mode = ViewMode::Scopes;
@@ -385,7 +485,11 @@ int main() {
       if (ImGui::Button(label)) ImGui::OpenPopup("range");
       ImGui::SameLine();
       if (minV >= maxV - 0.01f) maxV = minV + 0.01f;
+      float sliderWidth = 150.0f; // consistent width
+      ImGui::SetNextItemWidth(sliderWidth);
       ImGui::SliderFloat("##slider", &value, minV, maxV, fmt);
+      ImGui::SameLine();
+      ImGui::Text("min %.4f / max %.4f", minV, maxV);
       if (ImGui::BeginPopup("range")) {
         ImGui::Text("Adjust range");
         ImGui::InputFloat("Min", &minV, 0.1f, 1.0f, "%.2f");
@@ -398,7 +502,6 @@ int main() {
     static float speedMin = 0.1f, speedMax = 6.0f;
     static float dampingMin = 0.1f, dampingMax = 2.5f;
     static float noiseResMin = 0.1f, noiseResMax = 8.0f;
-    static float noiseAmpMin = 0.0f, noiseAmpMax = 6.0f;
     static float noiseRandMin = 0.0f, noiseRandMax = 6.0f;
     static float noiseRespMin = 0.0f, noiseRespMax = 3.0f;
     static float noiseFadeMin = 0.0f, noiseFadeMax = 1.0f;
@@ -415,7 +518,6 @@ int main() {
     slider_with_range("Damping scale", userDampScale, dampingMin, dampingMax, "%.4f");
     ImGui::SeparatorText("Noise Field");
     slider_with_range("Noise resolution", userNoiseScale, noiseResMin, noiseResMax, "%.4f");
-    slider_with_range("Noise amplitude", userNoiseAmplitude, noiseAmpMin, noiseAmpMax, "%.4f");
     slider_with_range("Noise randomness", userNoiseRandomness, noiseRandMin, noiseRandMax, "%.4f");
     slider_with_range("Noise responsiveness", userNoiseResponsiveness, noiseRespMin, noiseRespMax, "%.4f");
     slider_with_range("Noise fade", userNoiseFade, noiseFadeMin, noiseFadeMax, "%.4f");
@@ -428,6 +530,15 @@ int main() {
       desiredParticleCount = std::clamp(static_cast<int>(countF + 0.5f),
                                         static_cast<int>(countMin),
                                         static_cast<int>(countMax));
+    }
+    ImGui::Checkbox("GPU river points (no trails)", &useGpuRiverPoints);
+    ImGui::Checkbox("GPU trails (instanced)", &useGpuTrails);
+    ImGui::Checkbox("Show noise behind particles", &showNoiseBehind);
+    {
+      float histF = static_cast<float>(historyLength);
+      float histMin = 4.0f, histMax = 32.0f;
+      slider_with_range("Trail history length", histF, histMin, histMax, "%.0f");
+      historyLength = std::clamp(static_cast<int>(histF + 0.5f), 2, 64);
     }
     {
       if (trailMin < 1.0f) trailMin = 1.0f;
@@ -442,38 +553,14 @@ int main() {
     ImGui::End();
 
     if (showNoiseMap) {
-      ImGui::Begin("Noise Map");
-      static float previewTime = 0.0f;
-      // Drift controlled by noise fade speed (0 = static).
-      float fadeRate = std::clamp(userNoiseFade, 0.0f, 1.0f);
-      float fadeSpeed = std::clamp(userNoiseFadeSpeed, 0.0f, 2.0f);
-      previewTime += dt * 0.00001f * fadeSpeed;
+      float uiHeightNoise = imguiIO.DisplaySize.y - uiHeightControls - 3 * uiMargin;
+      ImGui::SetNextWindowPos(ImVec2(uiX, uiY + uiHeightControls + uiMargin), ImGuiCond_Always);
+      ImGui::SetNextWindowSize(ImVec2(controlPanelWidth, std::min(uiHeightNoise, imguiIO.DisplaySize.y * 0.25f)), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Noise Map", nullptr, ImGuiWindowFlags_NoCollapse);
       const int N = 96;
-      const float size = 256.0f;
       ImVec2 start = ImGui::GetCursorScreenPos();
+      float size = 140.0f; // fixed smaller map to mirror reference
       ImDrawList *draw = ImGui::GetWindowDrawList();
-      auto value_noise = [](float x, float y, float t) {
-        auto frac = [](float v) { return v - floorf(v); };
-        auto hash = [&](float xi, float yi, float ti) {
-          return frac(sinf(xi * 127.1f + yi * 311.7f + ti * 74.7f) * 43758.5453f);
-        };
-        float xi = floorf(x);
-        float yi = floorf(y);
-        float xf = x - xi;
-        float yf = y - yi;
-        float n00 = hash(xi, yi, t);
-        float n10 = hash(xi + 1.0f, yi, t);
-        float n01 = hash(xi, yi + 1.0f, t);
-        float n11 = hash(xi + 1.0f, yi + 1.0f, t);
-        float u = xf * xf * (3.0f - 2.0f * xf);
-        float v = yf * yf * (3.0f - 2.0f * yf);
-        float nx0 = n00 * (1.0f - u) + n10 * u;
-        float nx1 = n01 * (1.0f - u) + n11 * u;
-        return nx0 * (1.0f - v) + nx1 * v;
-      };
-      auto perlin_noise = [&](float x, float y, float t) {
-        return value_noise(x, y, t);
-      };
       static std::vector<float> noiseGrid;
       if (noiseGrid.size() != static_cast<size_t>(N * N)) {
         noiseGrid.assign(static_cast<size_t>(N * N), 0.5f);
@@ -481,22 +568,21 @@ int main() {
       float cell = size / N;
       for (int y = 0; y < N; ++y) {
         for (int x = 0; x < N; ++x) {
-          float px = static_cast<float>(x) / (N - 1);
-          float py = static_cast<float>(y) / (N - 1);
-          float worldScale = std::max(0.1f, userNoiseScale * 2.0f);
-          float v = perlin_noise(px * worldScale,
-                                 py * worldScale,
-                                 noiseTime * 0.05f);
-          // Use raw noise value (0..1) so darkest = 0, brightest = 1.
+          // Map to same domain as flow: [-1,1] scaled by userNoiseScale
+          float px = (static_cast<float>(x) / (N - 1) - 0.5f) * 2.0f;
+          float py = (static_cast<float>(y) / (N - 1) - 0.5f) * 2.0f;
+          float worldScale = std::max(0.1f, userNoiseScale);
+          float v = fbm_noise3(px * worldScale,
+                               py * worldScale,
+                               noiseTime * 0.5f);
           float target = std::clamp(v, 0.0f, 1.0f);
           size_t idx = static_cast<size_t>(y * N + x);
           float prev = noiseGrid[idx];
-          // Fade amount controls blending, fade speed controls time; if fade is 0, keep last frame.
           float fadeRate = std::clamp(userNoiseFade, 0.0f, 1.0f);
-          float lerp = fadeRate * 0.2f;
-          float blended = (fadeRate > 0.0f) ? prev * (1.0f - lerp) + target * lerp : prev;
+          // Minimal smoothing so preview matches flow more closely.
+          float lerp = fadeRate * 0.05f;
+          float blended = (fadeRate > 0.0f) ? prev * (1.0f - lerp) + target * lerp : target;
           noiseGrid[idx] = blended;
-          // Contrast slider to tune visibility.
           float vis = std::clamp((blended - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
           ImU32 col = ImGui::GetColorU32(ImVec4(vis, vis, vis, 1.0f));
           ImVec2 a = ImVec2(start.x + x * cell, start.y + y * cell);
@@ -505,7 +591,7 @@ int main() {
         }
       }
       ImGui::Dummy(ImVec2(size, size));
-      ImGui::Text("Noise driven by resolution/amp/randomness sliders");
+      ImGui::Text("Noise driven by resolution/randomness/fade sliders");
       ImGui::End();
     }
 
@@ -529,13 +615,17 @@ int main() {
 #endif
 
 #ifdef USE_CUDA
-    bool gpu_ok = !forceCpu && !river_mode;
+    bool gpu_ok = !forceCpu && (!river_mode || useGpuRiverPoints);
 
     Vec3 *mappedPos = d_pos;
-    if (gpu_ok && cudaVbo) {
-      if (cudaGraphicsMapResources(1, &cudaVbo, 0) != cudaSuccess) {
-        std::cerr << "CUDA map VBO failed, falling back to CPU\n";
+    if (gpu_ok && cudaInteropOk && cudaVbo) {
+      cudaError_t mapErr = cudaGraphicsMapResources(1, &cudaVbo, 0);
+      if (mapErr != cudaSuccess) {
+        std::cerr << "CUDA map VBO failed: " << cudaGetErrorString(mapErr) << " — falling back to CPU\n";
         gpu_ok = false;
+        cudaInteropOk = false;
+        cudaGraphicsUnregisterResource(cudaVbo);
+        cudaVbo = nullptr;
       } else {
         size_t size = 0;
         cudaGraphicsResourceGetMappedPointer(reinterpret_cast<void **>(&mappedPos), &size, cudaVbo);
@@ -543,9 +633,9 @@ int main() {
     }
     if (gpu_ok) {
       update_particles_gpu(mappedPos, d_vel, particleCount, dt, alpha_gain, beta_gain,
-                           river_mode, speedScale, dampScale, noiseScale, noiseAmp,
+                           river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
-                           noiseTime);
+                           noiseTime, d_respawn);
       cudaError_t err = cudaPeekAtLastError();
       if (err != cudaSuccess) {
         std::cerr << "CUDA particle update error: " << cudaGetErrorString(err)
@@ -557,26 +647,152 @@ int main() {
         gpu_ok = false;
       }
     }
-    if (gpu_ok && cudaVbo) {
+    if (gpu_ok && cudaInteropOk && cudaVbo) {
       cudaGraphicsUnmapResources(1, &cudaVbo, 0);
+    }
+    if (gpu_ok && useGpuTrails) {
+#ifdef USE_CUDA
+      if (cudaHistory) {
+        if (cudaGraphicsMapResources(1, &cudaHistory, 0) == cudaSuccess) {
+          float4 *mappedHist = nullptr;
+          size_t histSize = 0;
+          cudaGraphicsResourceGetMappedPointer(reinterpret_cast<void **>(&mappedHist), &histSize, cudaHistory);
+          if (historyDirty) {
+            // Initialize all slots with current positions (host copy).
+            std::vector<float4> init(static_cast<size_t>(particleCount * currentHistoryLength));
+            for (int i = 0; i < particleCount; ++i) {
+              for (int k = 0; k < currentHistoryLength; ++k) {
+                size_t idx = static_cast<size_t>(i * currentHistoryLength + k);
+                init[idx] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+              }
+            }
+            cudaMemcpy(mappedHist, init.data(),
+                       init.size() * sizeof(float4), cudaMemcpyHostToDevice);
+            historyDirty = false;
+          }
+          HistoryConfig hcfg{currentHistoryLength, historyHead, particleCount};
+          write_history_gpu(mappedPos, mappedHist, hcfg, d_respawn);
+          cudaGraphicsUnmapResources(1, &cudaHistory, 0);
+        }
+      } else
+#endif
+      {
+#ifdef USE_OPENGL
+        // Fallback: write via CPU if CUDA interop not available.
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, app.history_buffer());
+        float4 *histMap = reinterpret_cast<float4 *>(
+            glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0,
+                             static_cast<GLsizeiptr>(particleCount * currentHistoryLength * sizeof(float4)),
+                             GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+        if (histMap) {
+          if (historyDirty) {
+            for (int i = 0; i < particleCount; ++i) {
+              for (int k = 0; k < currentHistoryLength; ++k) {
+                size_t idx = static_cast<size_t>(i * currentHistoryLength + k);
+                histMap[idx] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+              }
+            }
+            historyDirty = false;
+          } else {
+            for (int i = 0; i < particleCount; ++i) {
+              size_t idx = static_cast<size_t>(i * currentHistoryLength + historyHead);
+              histMap[idx] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+              // If we just respawned, clear the rest of the history.
+              // Note: no respawn flags in CPU path; conservative: if at border, reset all.
+              if (positions[i].x > 1.04f || positions[i].x < -1.04f ||
+                  positions[i].y > 1.04f || positions[i].y < -1.04f) {
+                for (int k = 0; k < currentHistoryLength; ++k) {
+                  size_t id2 = static_cast<size_t>(i * currentHistoryLength + k);
+                  histMap[id2] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+                }
+              }
+            }
+          }
+          glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        }
+#endif
+      }
     }
     if (!gpu_ok) {
 #endif
       update_particles_cpu(positions, velocities, dt, alpha_gain, beta_gain,
-                           river_mode, speedScale, dampScale, noiseScale, noiseAmp,
+                           river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
                            noiseTime);
+#ifdef USE_OPENGL
+      if (useGpuTrails && app.history_buffer()) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, app.history_buffer());
+        float4 *histMap = reinterpret_cast<float4 *>(
+            glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0,
+                             static_cast<GLsizeiptr>(particleCount * currentHistoryLength * sizeof(float4)),
+                             GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+        if (histMap) {
+          if (historyDirty) {
+            for (int i = 0; i < particleCount; ++i) {
+              for (int k = 0; k < currentHistoryLength; ++k) {
+                size_t idx = static_cast<size_t>(i * currentHistoryLength + k);
+                histMap[idx] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+              }
+            }
+            historyDirty = false;
+          } else {
+            for (int i = 0; i < particleCount; ++i) {
+              size_t idx = static_cast<size_t>(i * currentHistoryLength + historyHead);
+              histMap[idx] = {positions[i].x, positions[i].y, positions[i].z, 1.0f};
+            }
+          }
+          glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+        }
+      }
+#endif
 #ifdef USE_CUDA
     }
 #endif
 
-    bool renderParticles = mode != ViewMode::Scopes;
+  bool renderParticles = mode != ViewMode::Scopes;
 
-    // Draw: if CUDA+GL interop is active, buffer already holds positions.
+  // Draw: if CUDA+GL interop is active, buffer already holds positions.
 #if defined(USE_OPENGL)
+  float reservedWidth = controlPanelWidth + 2 * uiMargin;
+  int renderWidth = static_cast<int>(std::max(1.0f, imguiIO.DisplaySize.x - reservedWidth));
+  int renderHeight = static_cast<int>(imguiIO.DisplaySize.y);
+  glViewport(0, 0, renderWidth, renderHeight);
     app.clear(0.02f, 0.02f, 0.05f, 1.0f);
+    if (showNoiseBehind) {
+      // Draw the noise map as a grayscale background behind particles using the same FBM.
+      constexpr int N = 128;
+      constexpr int bins = 32;
+      std::vector<std::vector<Vec3>> buckets(bins);
+      float worldScale = std::max(0.1f, userNoiseScale);
+      for (int y = 0; y < N; ++y) {
+        for (int x = 0; x < N; ++x) {
+          float px = (static_cast<float>(x) / (N - 1) - 0.5f) * 2.0f;
+          float py = (static_cast<float>(y) / (N - 1) - 0.5f) * 2.0f;
+          float v = fbm_noise3(px * worldScale, py * worldScale, noiseTime * 0.5f);
+          float vis = std::clamp((v - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
+          int bin = std::min(bins - 1, static_cast<int>(vis * static_cast<float>(bins)));
+          buckets[bin].push_back(Vec3{px, py, 0.0f});
+        }
+      }
+      for (int b = 0; b < bins; ++b) {
+        if (buckets[b].empty()) continue;
+        float intensity = (static_cast<float>(b) + 0.5f) / static_cast<float>(bins);
+        float alpha = 0.14f + 0.22f * intensity;
+        app.draw(buckets[b].size(), buckets[b].data(), intensity, intensity, intensity, alpha);
+      }
+    }
     if (renderParticles) {
-      if (river_mode) {
+      bool trailsActive = useGpuTrails && currentHistoryLength > 1;
+      if (trailsActive != prevGpuTrails) {
+        historyDirty = true;
+        historyHead = 0;
+        frameIndex = 0;
+        prevGpuTrails = trailsActive;
+      }
+      if (useGpuTrails && currentHistoryLength > 1) {
+        app.draw_trails_instanced(static_cast<size_t>(particleCount), currentHistoryLength, historyHead,
+                                  0.8f, 0.9f, 1.0f, 0.6f);
+      } else if (river_mode && !useGpuRiverPoints) {
         // CPU-rendered line trails for river mode.
         const int segments = std::max(1, trailSegments);
         const float spacing = 14.0f; // history per segment (frames back)
@@ -658,6 +874,8 @@ int main() {
 #endif
 
 #ifdef USE_OPENGL
+    // Restore full viewport for ImGui.
+    glViewport(0, 0, static_cast<GLsizei>(imguiIO.DisplaySize.x), static_cast<GLsizei>(imguiIO.DisplaySize.y));
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     glfwSwapBuffers(app.window());
@@ -669,6 +887,7 @@ int main() {
   if (cudaVbo) cudaGraphicsUnregisterResource(cudaVbo);
   if (d_pos) cudaFree(d_pos);
   if (d_vel) cudaFree(d_vel);
+  if (d_respawn) cudaFree(d_respawn);
 #endif
 #ifdef USE_OPENGL
   ImGui_ImplOpenGL3_Shutdown();
