@@ -31,7 +31,8 @@ public:
                              float r = 0.8f, float g = 0.9f, float b = 1.0f, float a = 0.6f);
   // Set EEG-driven weights for shader-based coloring.
   void set_color_weights(float wCalm, float wFocused, float wStable, float wUnfocused,
-                         float activation, float colorBoost, float alphaScale);
+                         float activation, float colorBoost, float alphaScale,
+                         float asymmetry = 0.0f, float time = 0.0f);
   unsigned int vbo() const { return vbo_; }
   unsigned int history_buffer() const { return history_ssbo_; }
   GLFWwindow *window() const { return window_; }
@@ -56,10 +57,16 @@ private:
   int trail_activation_loc_ = -1;
   int trail_colorboost_loc_ = -1;
   int trail_alpha_loc_ = -1;
+  int asymmetry_loc_ = -1;
+  int trail_asymmetry_loc_ = -1;
+  int time_loc_ = -1;
+  int trail_time_loc_ = -1;
   GLFWwindow *window_ = nullptr;
   float wCalm_ = 0.0f, wFocused_ = 0.0f, wStable_ = 0.0f, wUnfocused_ = 0.0f, activation_ = 0.0f;
   float colorBoost_ = 1.0f;
   float alphaScale_ = 1.0f;
+  float asymmetry_ = 0.0f;
+  float time_ = 0.0f;
 };
 #else
 // Stub when OpenGL is disabled.

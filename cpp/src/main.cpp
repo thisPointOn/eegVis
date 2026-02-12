@@ -13,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <cfloat>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 namespace {
 inline float frac01(float v) { return v - floorf(v); }
@@ -72,6 +75,35 @@ float fbm_noise3(float x, float y, float z, int octaves = 4) {
 #include <cuda_gl_interop.h>
 #endif
 
+// Rolling percentile buffer for robust normalization (replaces min/max).
+struct PercentileBuffer {
+  std::vector<float> data;
+  int head = 0;
+  int count = 0;
+  int capacity;
+  PercentileBuffer(int cap = 300) : data(cap, 0.0f), capacity(cap) {}
+  void push(float v) {
+    data[head] = v;
+    head = (head + 1) % capacity;
+    if (count < capacity) count++;
+  }
+  float percentile(float p) const {
+    if (count == 0) return 0.0f;
+    std::vector<float> sorted(data.begin(), data.begin() + count);
+    std::sort(sorted.begin(), sorted.end());
+    int idx = std::clamp(static_cast<int>(p * static_cast<float>(count - 1) + 0.5f), 0, count - 1);
+    return sorted[idx];
+  }
+  float normalize(float v, float lo_pct = 0.05f, float hi_pct = 0.95f) const {
+    if (count < 10) return 0.5f;  // not enough data yet
+    float p_lo = percentile(lo_pct);
+    float p_hi = percentile(hi_pct);
+    if (p_hi - p_lo < 1e-6f) return 0.5f;
+    return std::clamp((v - p_lo) / (p_hi - p_lo), 0.0f, 1.0f);
+  }
+  void reset() { head = 0; count = 0; }
+};
+
 int main() {
   const bool forceCpu = std::getenv("EEG_FORCE_CPU") != nullptr;
   if (forceCpu) {
@@ -86,16 +118,14 @@ int main() {
       ImVec4(0.8f, 0.3f, 0.8f, 1.0f),  ImVec4(0.3f, 0.9f, 0.6f, 1.0f),
       ImVec4(0.9f, 0.8f, 0.2f, 1.0f),  ImVec4(0.6f, 0.6f, 1.0f, 1.0f)};
   enum class ViewMode { Particles, Scopes, Split };
-  enum class VisualMode { Base, River };
   ViewMode mode = ViewMode::Particles;
-  VisualMode visual = VisualMode::Base;
   const int scope_window = 256;
   std::vector<float> scope_latest;
-  float userSpeedScale = 4.575f;
+  float userSpeedScale = 3.3f;
   float userSpeedMin = 0.5f;
   float userSpeedMax = 2.976f;
   float userSpeedJitter = 0.493f;
-  float userDampScale = 0.922f;
+  float userDampScale = 2.05f;
   float userNoiseScale = 2.105f;
   float userNoiseRandomness = 0.153f;
   float userDirectionality = 0.0f;
@@ -104,13 +134,17 @@ int main() {
   int userNoiseOctaves = 4;
   bool showNoiseMap = true;
   int trailSegments = 6;
-  float noiseTime = 0.0f;    // z-coordinate through 3D noise field; controls field evolution
+  float noiseTime = []{
+    std::mt19937 g(std::random_device{}());
+    return std::uniform_real_distribution<float>(0.0f, 1000.0f)(g);
+  }();    // random start in 3D noise field
+  float colorTime = 0.0f;    // steadily advancing clock for color evolution (independent of noise fade)
   float colorBoost = 1.5f;
   float brightnessMin = 0.2f, brightnessMax = 10.0f;
-  float manualAlpha = 1.0f;
+  float manualAlpha = 0.32f;
   float alphaMin = 0.1f, alphaMax = 10.0f;
   float noisePreviewContrast = 3.714f;
-  int particleCount = 8000;
+  int particleCount = 600000;
   int desiredParticleCount = particleCount;
   bool useGpuRiverPoints = true;
   bool useGpuTrails = true;
@@ -133,13 +167,14 @@ int main() {
 
   std::vector<Vec3> positions(static_cast<size_t>(particleCount));
   std::vector<Vec3> velocities(static_cast<size_t>(particleCount));
-  std::mt19937 rng(42);
+  std::mt19937 rng(std::random_device{}());
   std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::uniform_real_distribution<float> seedDist(0.0f, 1.0f);
   auto initialize_particles = [&](int count) {
     positions.assign(static_cast<size_t>(count), Vec3{0, 0, 0});
     velocities.assign(static_cast<size_t>(count), Vec3{0, 0, 0});
     for (int i = 0; i < count; ++i) {
-      positions[i] = {dist(rng), dist(rng), dist(rng)};
+      positions[i] = {dist(rng), dist(rng), seedDist(rng)};  // z = color seed [0,1]
       velocities[i] = {0.0f, 0.0f, 0.0f};
     }
   };
@@ -207,7 +242,7 @@ int main() {
   std::cout << "Listening for raw EEG epochs on UDP port " << cfg.port << "...\n";
   auto lastTime = std::chrono::steady_clock::now();
   std::vector<float> latest;
-  static BandPowers smooth{0, 0, 0, 0};
+  static BandPowers smooth{0, 0, 0, 0, 0};
   size_t last_feature_idx = 0;
   bool announced_wait = false;
   bool have_features = false;
@@ -216,9 +251,14 @@ int main() {
   float red_noise = 0.0f;
   // Smoothed EEG-derived controls.
   auto smooth_val = [](float prev, float x) {
-    return prev + 0.03f * (x - prev);
+    return prev + 0.15f * (x - prev);
   };
   float calm = 0.0f, focus = 0.0f, instability = 0.0f, activation = 0.0f;
+  // Clinical neurofeedback scores (alternative mode)
+  NeurofeedbackScores nfScores{0, 0, 0, 0, 0};
+  float nfCalm = 0.0f, nfFocus = 0.0f, nfEngagement = 0.0f, nfMeditation = 0.0f, nfArousal = 0.0f;
+  bool useClinicalMode = false; // toggle: false=original, true=clinical ratios
+  float alphaAsymmetry = 0.0f;
   struct ParamSet {
     float noiseResolution;
     float noiseResponsiveness;
@@ -228,35 +268,187 @@ int main() {
     float dampingScale;
     float downwardBias;
     float noiseMapContrast;
+    float coherence;      // 0=chaotic, 1=organized streams
+    float microAmount;    // 0=smooth, 1=fine turbulence
+    float noiseRandomness;
+    float noiseOctaves;   // stored as float for smooth blending, cast to int when used
   };
   ParamSet simParams{userNoiseScale, userNoiseResponsiveness, userNoiseFade,
-                     userSpeedScale, userSpeedJitter, userDampScale, userDirectionality, noisePreviewContrast};
-  float wCalm = 0.0f, wFocused = 0.0f, wStable = 1.0f, wUnfocused = 0.0f;
+                     userSpeedScale, userSpeedJitter, userDampScale, userDirectionality, noisePreviewContrast,
+                     0.5f, 0.0f, userNoiseRandomness, static_cast<float>(userNoiseOctaves)};
+  float wFlow = 0.25f, wActive = 0.25f, wSerene = 0.25f, wTurbulent = 0.25f;
+  // Preview mode: -1 = off (EEG-driven), 0-3 = force that state
+  int previewState = -1;
+  int lastPreviewState = -1; // tracks changes so we snap once
   // Slider ranges (live; used for EEG normalization).
   float speedMin = 0.1f, speedMax = 6.0f;
-  float dampingMin = 0.1f, dampingMax = 2.5f;
+  float dampingMin = 0.0f, dampingMax = 2.5f;
   float noiseResMin = 0.1f, noiseResMax = 8.0f;
   float noiseRandMin = 0.0f, noiseRandMax = 6.0f;
   float noiseRespMin = 0.0f, noiseRespMax = 3.0f;
-  float noiseFadeMin = 0.0f, noiseFadeMax = 2.0f;
+  float noiseFadeMin = 0.0f, noiseFadeMax = 30.0f;
   float noiseContrastMin = 0.1f, noiseContrastMax = 4.0f;
   float speedJitterMin = 0.0f, speedJitterMax = 3.0f;
   float biasMin = 0.0f, biasMax = 10.0f;
-  float countMin = 500.0f, countMax = 20000.0f;
+  float countMin = 1000.0f, countMax = 1000000.0f;
   float trailMin = 3.0f, trailMax = 32.0f;
 
-  // Calibration accumulators
-  enum class CalState { Calm, Active, Done };
-  CalState calState = CalState::Calm;
+  // Passive calibration: continuously accumulate band power stats
+  enum class CalState { Collecting, Done };
+  CalState calState = CalState::Collecting;
   int calFrames = 0;
-  const int calmFramesTarget = 30;   // ~2s @ 15 FPS feature updates
-  const int activeFramesTarget = 30; // ~2s
-  BandPowers calmSum{0, 0, 0, 0};
-  BandPowers calmSq{0, 0, 0, 0};
-  BandPowers activeSum{0, 0, 0, 0};
+  const int calMinFrames = 60;       // ~4s minimum before baseline kicks in
+  BandPowers calSum{0, 0, 0, 0, 0};    // running sum for mean
+  BandPowers calSq{0, 0, 0, 0, 0};     // running sum-of-squares for std
   bool baselineReady = false;
-  BandPowers calmMean{0, 0, 0, 0};
-  BandPowers calmStd{1, 1, 1, 1};
+  BandPowers calmMean{0, 0, 0, 0, 0};
+  BandPowers calmStd{1, 1, 1, 1, 1};
+  int lastSaveFrames = 0;            // for periodic auto-save
+
+  // Percentile-based normalization buffers (rolling ~20s window)
+  PercentileBuffer pctCalm(300), pctFocus(300), pctInst(300), pctAct(300);
+  PercentileBuffer pctNfCalm(300), pctNfFocus(300), pctNfEng(300), pctNfMed(300), pctNfArousal(300);
+
+  // Artifact rejection stats
+  int artifactFramesRejected = 0;
+  int artifactFramesTotal = 0;
+  float artifactRejectionRate = 0.0f;  // rolling percentage
+  // Thresholds (uV) — configurable from UI
+  float artifactPeakThreshold = 100.0f;   // peak-to-peak in 200ms window
+  float artifactGradThreshold = 50.0f;    // per-sample voltage jump
+
+  // Adaptive difficulty
+  bool adaptiveDifficulty = false;
+  float adaptiveLoPct = 0.05f;   // lower percentile for normalization
+  float adaptiveHiPct = 0.95f;   // upper percentile for normalization
+  // Reward rate tracking (per NF score, 60s sliding window)
+  static constexpr int REWARD_WINDOW = 900;  // ~60s at 15 Hz feature rate
+  std::vector<int> rewardHistory(REWARD_WINDOW, 0);  // 1=rewarded, 0=not
+  int rewardHead = 0, rewardCount = 0;
+  float rewardRate = 0.0f;
+  float lastDifficultyAdjust = 0.0f;  // seconds since last adjustment
+
+  // Profile state
+  std::string profileName = "default";
+  char profileNameBuf[128] = "default";
+  std::string profileDir;
+  std::vector<std::string> profileList;
+  int selectedProfileIdx = -1;
+  std::string profileStatus;       // status message shown in UI
+  float profileStatusTimer = 0.0f; // seconds remaining to show status
+  {
+    const char* home = std::getenv("HOME");
+    profileDir = std::string(home ? home : ".") + "/.eegvis/profiles/";
+    std::filesystem::create_directories(profileDir);
+  }
+
+  auto scan_profiles = [&]() {
+    profileList.clear();
+    selectedProfileIdx = -1;
+    for (const auto& entry : std::filesystem::directory_iterator(profileDir)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".json") {
+        std::string stem = entry.path().stem().string();
+        profileList.push_back(stem);
+      }
+    }
+    std::sort(profileList.begin(), profileList.end());
+    for (int i = 0; i < static_cast<int>(profileList.size()); ++i) {
+      if (profileList[i] == profileName) {
+        selectedProfileIdx = i;
+        break;
+      }
+    }
+  };
+
+  auto save_profile = [&]() {
+    nlohmann::json j;
+    j["name"] = profileName;
+    j["calFrames"] = calFrames;
+    j["calSum"] = {calSum.theta, calSum.alpha, calSum.smr, calSum.beta, calSum.gamma};
+    j["calSq"] = {calSq.theta, calSq.alpha, calSq.smr, calSq.beta, calSq.gamma};
+    j["calmMean"] = {calmMean.theta, calmMean.alpha, calmMean.smr, calmMean.beta, calmMean.gamma};
+    j["calmStd"] = {calmStd.theta, calmStd.alpha, calmStd.smr, calmStd.beta, calmStd.gamma};
+    j["useClinicalMode"] = useClinicalMode;
+    j["adaptiveDifficulty"] = adaptiveDifficulty;
+    j["adaptiveLoPct"] = adaptiveLoPct;
+    j["adaptiveHiPct"] = adaptiveHiPct;
+    std::ofstream f(profileDir + profileName + ".json");
+    if (f) {
+      f << j.dump(2);
+      profileStatus = "Saved \"" + profileName + "\"";
+      profileStatusTimer = 3.0f;
+      scan_profiles(); // refresh list so new profile appears
+    } else {
+      profileStatus = "Failed to save!";
+      profileStatusTimer = 3.0f;
+    }
+  };
+
+  auto load_profile = [&](const std::string& name) -> bool {
+    std::ifstream f(profileDir + name + ".json");
+    if (!f) {
+      profileStatus = "Profile \"" + name + "\" not found";
+      profileStatusTimer = 3.0f;
+      return false;
+    }
+    nlohmann::json j = nlohmann::json::parse(f, nullptr, false);
+    if (j.is_discarded()) {
+      profileStatus = "Profile \"" + name + "\" has invalid JSON";
+      profileStatusTimer = 3.0f;
+      return false;
+    }
+    profileName = j.value("name", name);
+    strncpy(profileNameBuf, profileName.c_str(), sizeof(profileNameBuf) - 1);
+    profileNameBuf[sizeof(profileNameBuf) - 1] = '\0';
+    calFrames = j.value("calFrames", 0);
+    if (j.contains("calSum")) {
+      auto s = j["calSum"];
+      if (s.size() >= 5) calSum = {s[0], s[1], s[2], s[3], s[4]};
+      else if (s.size() >= 4) calSum = {s[0], s[1], 0, s[2], s[3]};  // old format: no SMR
+    }
+    if (j.contains("calSq")) {
+      auto s = j["calSq"];
+      if (s.size() >= 5) calSq = {s[0], s[1], s[2], s[3], s[4]};
+      else if (s.size() >= 4) calSq = {s[0], s[1], 0, s[2], s[3]};
+    }
+    if (j.contains("calmMean")) {
+      auto cm = j["calmMean"];
+      if (cm.size() >= 5) calmMean = {cm[0], cm[1], cm[2], cm[3], cm[4]};
+      else if (cm.size() >= 4) calmMean = {cm[0], cm[1], 0, cm[2], cm[3]};
+    }
+    if (j.contains("calmStd")) {
+      auto cs = j["calmStd"];
+      if (cs.size() >= 5) calmStd = {cs[0], cs[1], cs[2], cs[3], cs[4]};
+      else if (cs.size() >= 4) calmStd = {cs[0], cs[1], 1, cs[2], cs[3]};
+    }
+    useClinicalMode = j.value("useClinicalMode", false);
+    adaptiveDifficulty = j.value("adaptiveDifficulty", false);
+    adaptiveLoPct = j.value("adaptiveLoPct", 0.05f);
+    adaptiveHiPct = j.value("adaptiveHiPct", 0.95f);
+    if (calFrames >= calMinFrames) {
+      calState = CalState::Done;
+      baselineReady = true;
+    } else {
+      calState = CalState::Collecting;
+      baselineReady = false;
+    }
+    lastSaveFrames = calFrames;
+    scan_profiles(); // update selected index
+    profileStatus = "Loaded \"" + profileName + "\" (" + std::to_string(calFrames) + " frames)";
+    profileStatusTimer = 3.0f;
+    return true;
+  };
+
+  scan_profiles();
+  if (load_profile(profileName)) {
+    std::cout << "Profile \"" << profileName << "\" loaded: " << calFrames
+              << " cal frames, baseline " << (baselineReady ? "ready" : "collecting")
+              << ", mode " << (useClinicalMode ? "clinical" : "original") << std::endl;
+    profileStatusTimer = 5.0f;  // show status longer on startup
+  } else {
+    std::cout << "No saved profile found — will calibrate from scratch." << std::endl;
+  }
+
   while (app.running()) {
     app.poll();
 #ifdef USE_OPENGL
@@ -270,6 +462,7 @@ int main() {
     // Noise fade controls how fast the 3D noise field evolves (z-axis movement).
     float fadeRate = std::clamp(userNoiseFade, 0.0f, 2.0f);
     noiseTime += dt * 0.05f * fadeRate;
+    colorTime += dt;  // steady ~1.0/sec for evolving color fields
     historyHead = static_cast<int>(frameIndex % static_cast<size_t>(std::max(1, currentHistoryLength)));
     ++frameIndex;
     // Resize particles if requested.
@@ -332,7 +525,7 @@ int main() {
       historyDirty = true;
     }
     size_t written = buffer.write_count();
-    bool river_mode = (visual == VisualMode::River);
+    bool river_mode = true;
     float speedScale = userSpeedScale;
     float speedMinVal = userSpeedMin;
     float speedMaxVal = std::max(userSpeedMin + 0.01f, userSpeedMax);
@@ -370,6 +563,54 @@ int main() {
       last_feature_idx = written;
 
       buffer.latest(window, latest);
+
+      // --- Per-channel artifact rejection ---
+      // Continuously learn typical data range; only reject after enough samples seen.
+      bool artifactDetected = false;
+      {
+        // Measure peak-to-peak and max gradient for this frame
+        float framePP = 0.0f, frameGrad = 0.0f;
+        for (int ch = 0; ch < channels; ++ch) {
+          const int chOffset = ch * window;
+          float chMin = latest[chOffset], chMax = chMin;
+          for (int s = 1; s < window; ++s) {
+            float v = latest[chOffset + s];
+            if (v < chMin) chMin = v;
+            if (v > chMax) chMax = v;
+            frameGrad = std::max(frameGrad, std::abs(v - latest[chOffset + s - 1]));
+          }
+          framePP = std::max(framePP, chMax - chMin);
+        }
+
+        // Always learn typical range (EMA), even after calibration
+        static float typicalPP = 0.0f, typicalGrad = 0.0f;
+        static int artSamples = 0;
+        if (artSamples == 0) {
+          typicalPP = framePP;
+          typicalGrad = frameGrad;
+        } else {
+          typicalPP = 0.95f * typicalPP + 0.05f * framePP;
+          typicalGrad = 0.95f * typicalGrad + 0.05f * frameGrad;
+        }
+        artSamples++;
+        // Update thresholds at 5x typical (generous)
+        artifactPeakThreshold = typicalPP * 5.0f;
+        artifactGradThreshold = typicalGrad * 5.0f;
+
+        // Only reject after we've seen enough data to know what's normal
+        if (artSamples > 30) {
+          artifactFramesTotal++;
+          if (framePP > artifactPeakThreshold || frameGrad > artifactGradThreshold) {
+            artifactDetected = true;
+            artifactFramesRejected++;
+          }
+          artifactRejectionRate = 0.99f * artifactRejectionRate + 0.01f * (artifactDetected ? 1.0f : 0.0f);
+        }
+      }
+
+      // Skip feature computation if artifact detected
+      if (!artifactDetected) {
+
       BandPowers bp = compute_bandpowers_cpu(latest, channels, window);
 #ifdef USE_CUDA
       if (!forceCpu) {
@@ -390,7 +631,7 @@ int main() {
         double rms = std::sqrt(sumsq / window);
         red_noise = std::clamp(static_cast<float>(rms / 80.0), 0.0f, 1.0f);
       }
-      // Artifact gating: track variance spikes and damp gains.
+      // Soft artifact gating (dampen gains on variance spikes that pass threshold)
       float mean = 0.0f;
       for (float v : latest) mean += v;
       mean /= static_cast<float>(latest.size());
@@ -406,159 +647,324 @@ int main() {
       float spike = std::max(0.0f, (var - varEma) / (varEma + 1e-6f));
       float artifactGate = 1.0f / (1.0f + spike); // damp when spike rises
 
-      // Calibration accumulation
-      if (calState == CalState::Calm) {
-        calmSum.theta += bp.theta;
-        calmSum.alpha += bp.alpha;
-        calmSum.beta += bp.beta;
-        calmSum.gamma += bp.gamma;
-        calmSq.theta += bp.theta * bp.theta;
-        calmSq.alpha += bp.alpha * bp.alpha;
-        calmSq.beta += bp.beta * bp.beta;
-        calmSq.gamma += bp.gamma * bp.gamma;
-        calFrames++;
-        if (calFrames >= calmFramesTarget) {
-          calState = CalState::Active;
-          calFrames = 0;
-          std::cout << "\nCalibration: switch to ACTIVE (mental math)..." << std::endl;
-        }
-      } else if (calState == CalState::Active) {
-        activeSum.theta += bp.theta;
-        activeSum.alpha += bp.alpha;
-        activeSum.beta += bp.beta;
-        activeSum.gamma += bp.gamma;
-        calFrames++;
-        if (calFrames >= activeFramesTarget) {
-          calState = CalState::Done;
-          std::cout << "\nCalibration complete." << std::endl;
-        }
+      // Passive calibration: accumulate band power stats continuously
+      calSum.theta += bp.theta;  calSq.theta += bp.theta * bp.theta;
+      calSum.alpha += bp.alpha;  calSq.alpha += bp.alpha * bp.alpha;
+      calSum.smr   += bp.smr;    calSq.smr   += bp.smr   * bp.smr;
+      calSum.beta  += bp.beta;   calSq.beta  += bp.beta  * bp.beta;
+      calSum.gamma += bp.gamma;  calSq.gamma += bp.gamma * bp.gamma;
+      calFrames++;
+      if (calState == CalState::Collecting && calFrames >= calMinFrames) {
+        calState = CalState::Done;
+        std::cout << "\nPassive calibration ready (" << calFrames << " frames)." << std::endl;
       }
 
-      const float ema = 0.9f;
+      const float ema = 0.7f;
       smooth.theta = ema * smooth.theta + (1.0f - ema) * bp.theta;
       smooth.alpha = ema * smooth.alpha + (1.0f - ema) * bp.alpha;
-      smooth.beta = ema * smooth.beta + (1.0f - ema) * bp.beta;
+      smooth.smr   = ema * smooth.smr   + (1.0f - ema) * bp.smr;
+      smooth.beta  = ema * smooth.beta  + (1.0f - ema) * bp.beta;
       smooth.gamma = ema * smooth.gamma + (1.0f - ema) * bp.gamma;
 
-      alpha_gain = std::clamp(smooth.alpha / (smooth.theta + 1e-3f), 0.0f, 3.0f);
-      beta_gain = std::clamp(smooth.beta / (smooth.theta + 1e-3f), 0.0f, 3.0f);
+      // Raw band ratios — clamped to sane range, percentile buffers handle normalization
+      alpha_gain = std::clamp(smooth.alpha / (smooth.theta + 1e-3f), 0.0f, 20.0f);
+      beta_gain = std::clamp(smooth.beta / (smooth.theta + 1e-3f), 0.0f, 20.0f);
+      float activation_ratio = std::clamp(beta_gain / (alpha_gain + 1e-3f), 0.0f, 20.0f);
 
       if (calState == CalState::Done) {
+        float n = static_cast<float>(calFrames);
+        calmMean = {calSum.theta / n, calSum.alpha / n, calSum.smr / n, calSum.beta / n, calSum.gamma / n};
+        calmStd = {
+            std::sqrt(std::max(0.0f, calSq.theta / n - calmMean.theta * calmMean.theta)),
+            std::sqrt(std::max(0.0f, calSq.alpha / n - calmMean.alpha * calmMean.alpha)),
+            std::sqrt(std::max(0.0f, calSq.smr   / n - calmMean.smr   * calmMean.smr)),
+            std::sqrt(std::max(0.0f, calSq.beta  / n - calmMean.beta  * calmMean.beta)),
+            std::sqrt(std::max(0.0f, calSq.gamma / n - calmMean.gamma * calmMean.gamma))};
         if (!baselineReady) {
-          auto mean_std = [&](const BandPowers &sum, const BandPowers &sq, int n) {
-            BandPowers m{sum.theta / n, sum.alpha / n, sum.beta / n, sum.gamma / n};
-            BandPowers s{
-                std::sqrt(std::max(0.0f, sq.theta / n - m.theta * m.theta)),
-                std::sqrt(std::max(0.0f, sq.alpha / n - m.alpha * m.alpha)),
-                std::sqrt(std::max(0.0f, sq.beta / n - m.beta * m.beta)),
-                std::sqrt(std::max(0.0f, sq.gamma / n - m.gamma * m.gamma))};
-            return std::pair<BandPowers, BandPowers>(m, s);
-          };
-          auto res = mean_std(calmSum, calmSq, calmFramesTarget);
-          calmMean = res.first;
-          calmStd = res.second;
           baselineReady = true;
+          save_profile();
         }
-        auto z = [&](float v, float mean, float stdv) {
-          return (v - mean) / (stdv + 1e-3f);
-        };
-        alpha_gain = std::clamp(z(smooth.alpha, calmMean.alpha, calmStd.alpha), 0.0f, 3.0f);
-        beta_gain = std::clamp(z(smooth.beta, calmMean.beta, calmStd.beta), 0.0f, 3.0f);
+        if (calFrames - lastSaveFrames >= 300) {
+          save_profile();
+          lastSaveFrames = calFrames;
+        }
       }
 
       alpha_gain *= artifactGate;
       beta_gain *= artifactGate;
 
+      // Push raw ratios into percentile buffers (single normalization stage)
+      {
+        pctCalm.push(alpha_gain);
+        pctFocus.push(beta_gain);
+        pctInst.push(spike);
+        pctAct.push(activation_ratio);
+      }
+
+      // Compute clinical neurofeedback ratios from smoothed band powers
+      nfScores = compute_neurofeedback_scores(smooth);
+      {
+        // Push RAW ratios into percentile buffers (no pre-clamping — let
+        // the percentile buffer capture the full dynamic range).
+        pctNfCalm.push(nfScores.calm);
+        pctNfFocus.push(nfScores.focus);
+        pctNfEng.push(nfScores.engagement);
+        pctNfMed.push(nfScores.meditation);
+        pctNfArousal.push(nfScores.arousal);
+
+        // Normalize each score to [0,1] using its own rolling percentiles
+        float nfCalmRaw, nfFocusRaw, nfEngRaw, nfMedRaw, nfArousalRaw;
+        if (baselineReady) {
+          nfCalmRaw = pctNfCalm.normalize(nfScores.calm, adaptiveLoPct, adaptiveHiPct);
+          nfFocusRaw = pctNfFocus.normalize(nfScores.focus, adaptiveLoPct, adaptiveHiPct);
+          nfEngRaw = pctNfEng.normalize(nfScores.engagement, adaptiveLoPct, adaptiveHiPct);
+          nfMedRaw = pctNfMed.normalize(nfScores.meditation, adaptiveLoPct, adaptiveHiPct);
+          nfArousalRaw = pctNfArousal.normalize(nfScores.arousal, adaptiveLoPct, adaptiveHiPct);
+        } else {
+          // Before calibration: simple clamp so there's some movement
+          nfCalmRaw = std::clamp(nfScores.calm / 3.0f, 0.0f, 1.0f);
+          nfFocusRaw = std::clamp(nfScores.focus / 3.0f, 0.0f, 1.0f);
+          nfEngRaw = std::clamp(nfScores.engagement / 3.0f, 0.0f, 1.0f);
+          nfMedRaw = std::clamp(nfScores.meditation / 3.0f, 0.0f, 1.0f);
+          nfArousalRaw = std::clamp(nfScores.arousal / 3.0f, 0.0f, 1.0f);
+        }
+
+        nfCalm = smooth_val(nfCalm, nfCalmRaw);
+        nfFocus = smooth_val(nfFocus, nfFocusRaw);
+        nfEngagement = smooth_val(nfEngagement, nfEngRaw);
+        nfMeditation = smooth_val(nfMeditation, nfMedRaw);
+        nfArousal = smooth_val(nfArousal, nfArousalRaw);
+      }
+
+      float rawAsym = compute_alpha_asymmetry(latest, channels, window);
+      alphaAsymmetry = smooth_val(alphaAsymmetry, rawAsym);
+
       static int log_counter = 0;
       if (++log_counter % 30 == 0) { // log every ~30 feature updates (~2s)
-        std::cout << "Features theta/alpha/beta/gamma: " << smooth.theta << " / "
-                  << smooth.alpha << " / " << smooth.beta << " / " << smooth.gamma
+        std::cout << "Features theta/alpha/smr/beta/gamma: " << smooth.theta << " / "
+                  << smooth.alpha << " / " << smooth.smr << " / " << smooth.beta << " / " << smooth.gamma
                   << " | gains alpha/beta: " << alpha_gain << " / " << beta_gain
                   << " | calState: " << static_cast<int>(calState)
-                  << " | artifactGate: " << artifactGate << std::endl;
+                  << " | artifactGate: " << artifactGate
+                  << " | calm/focus/inst/act: " << calm << "/" << focus << "/" << instability << "/" << activation
+                  << " | nf C/F/E/M/A: " << nfCalm << "/" << nfFocus << "/" << nfEngagement << "/" << nfMeditation << "/" << nfArousal
+                  << " | mode: " << (useClinicalMode ? "clinical" : "original") << std::endl;
       }
 
       // EEG → motion/color mapping (smoothed).
-      float calmRaw = std::clamp(alpha_gain / 3.0f, 0.0f, 1.0f);
-      float focusRaw = std::clamp(beta_gain / 3.0f, 0.0f, 1.0f);
-      float instabilityRaw = std::clamp(spike * 0.5f, 0.0f, 1.0f);
-      float activationRaw = std::clamp(beta_gain / (alpha_gain + 1e-3f), 0.0f, 1.0f);
+      // Normalize using rolling percentiles for full dynamic range,
+      // with simple clamp fallback before calibration completes.
+      float calmRaw, focusRaw, instabilityRaw, activationRaw;
+      if (baselineReady) {
+        calmRaw = pctCalm.normalize(alpha_gain, adaptiveLoPct, adaptiveHiPct);
+        focusRaw = pctFocus.normalize(beta_gain, adaptiveLoPct, adaptiveHiPct);
+        instabilityRaw = pctInst.normalize(spike, adaptiveLoPct, adaptiveHiPct);
+        activationRaw = pctAct.normalize(activation_ratio, adaptiveLoPct, adaptiveHiPct);
+      } else {
+        calmRaw = std::clamp(alpha_gain / 3.0f, 0.0f, 1.0f);
+        focusRaw = std::clamp(beta_gain / 3.0f, 0.0f, 1.0f);
+        instabilityRaw = std::clamp(spike * 0.5f, 0.0f, 1.0f);
+        activationRaw = std::clamp(beta_gain / (alpha_gain + 1e-3f), 0.0f, 1.0f);
+      }
+
       calm = smooth_val(calm, calmRaw);
       focus = smooth_val(focus, focusRaw);
       instability = smooth_val(instability, instabilityRaw);
       activation = smooth_val(activation, activationRaw);
 
-      wStable =
-          (1.0f - instability) * 0.7f +
-          calm * 0.3f;
-      wCalm =
-          calm *
-          (1.0f - instability) *
-          (1.0f - activation * 0.5f);
-      wFocused =
-          focus *
-          (1.0f - instability) *
-          (1.0f - calm * 0.2f);
-      wUnfocused =
-          instability *
-          (1.0f - focus * 0.4f);
-      float sumW = wStable + wCalm + wFocused + wUnfocused + 1e-6f;
-      wStable /= sumW;
-      wCalm /= sumW;
-      wFocused /= sumW;
-      wUnfocused /= sumW;
+      // Sharper state classification with more separation
+      float relaxation = calm * (1.0f - activation);       // high alpha, low beta/alpha ratio
+      float engagement = focus * activation * (1.0f - instability); // high beta, high activation, stable
+      float arousal = activation * (1.0f - calm * 0.5f);   // high activation, not deeply calm
+      float distress = instability * (1.0f - focus * 0.3f) + // instability + lack of focus
+                       std::clamp(activation - 0.7f, 0.0f, 1.0f) * 0.5f; // very high activation
 
-      ParamSet stable{0.8f, 0.20f, 0.0f, 0.45f, 0.0f, 1.8f, 0.04f, 3.7f};
-      ParamSet calmP{0.6f, 0.25f, 0.0f, 0.30f, 0.0f, 2.2f, 0.03f, 3.6f};
-      ParamSet focused{1.0f, 0.35f, 0.0f, 0.70f, 0.0f, 1.4f, 0.06f, 3.7f};
-      ParamSet unfocused{4.5f, 0.80f, 0.60f, 1.10f, 0.50f, 0.6f, 0.02f, 3.7f};
-      ParamSet target{
-          wStable * stable.noiseResolution + wCalm * calmP.noiseResolution + wFocused * focused.noiseResolution + wUnfocused * unfocused.noiseResolution,
-          wStable * stable.noiseResponsiveness + wCalm * calmP.noiseResponsiveness + wFocused * focused.noiseResponsiveness + wUnfocused * unfocused.noiseResponsiveness,
-          wStable * stable.noiseFade + wCalm * calmP.noiseFade + wFocused * focused.noiseFade + wUnfocused * unfocused.noiseFade,
-          wStable * stable.particleSpeed + wCalm * calmP.particleSpeed + wFocused * focused.particleSpeed + wUnfocused * unfocused.particleSpeed,
-          wStable * stable.speedRandomness + wCalm * calmP.speedRandomness + wFocused * focused.speedRandomness + wUnfocused * unfocused.speedRandomness,
-          wStable * stable.dampingScale + wCalm * calmP.dampingScale + wFocused * focused.dampingScale + wUnfocused * unfocused.dampingScale,
-          wStable * stable.downwardBias + wCalm * calmP.downwardBias + wFocused * focused.downwardBias + wUnfocused * unfocused.downwardBias,
-          wStable * stable.noiseMapContrast + wCalm * calmP.noiseMapContrast + wFocused * focused.noiseMapContrast + wUnfocused * unfocused.noiseMapContrast};
-      if (eegControlsEnabled) {
-        auto clamp_to_range = [](float v, float minv, float maxv) {
-          float norm = (v - minv) / std::max(1e-5f, maxv - minv);
-          norm = std::clamp(norm, 0.0f, 1.0f);
-          return minv + norm * (maxv - minv);
-        };
-        auto blend_param = [](float current, float target) {
-          return current + 0.02f * (target - current);
-        };
-        simParams.noiseResolution = blend_param(simParams.noiseResolution, clamp_to_range(target.noiseResolution, noiseResMin, noiseResMax));
-        simParams.noiseResponsiveness = blend_param(simParams.noiseResponsiveness, clamp_to_range(target.noiseResponsiveness, noiseRespMin, noiseRespMax));
-        simParams.noiseFade = blend_param(simParams.noiseFade, clamp_to_range(target.noiseFade, noiseFadeMin, noiseFadeMax));
-        simParams.particleSpeed = blend_param(simParams.particleSpeed, clamp_to_range(target.particleSpeed, speedMin, speedMax));
-        simParams.speedRandomness = blend_param(simParams.speedRandomness, clamp_to_range(target.speedRandomness, speedJitterMin, speedJitterMax));
-        simParams.dampingScale = blend_param(simParams.dampingScale, clamp_to_range(target.dampingScale, dampingMin, dampingMax));
-        simParams.downwardBias = blend_param(simParams.downwardBias, clamp_to_range(target.downwardBias, biasMin, biasMax));
-        simParams.noiseMapContrast = blend_param(simParams.noiseMapContrast, clamp_to_range(target.noiseMapContrast, noiseContrastMin, noiseContrastMax));
+      // Power curve (^2) amplifies differences between states
+      wSerene = relaxation * relaxation;
+      wFlow = engagement * engagement;
+      wActive = (arousal * (1.0f - relaxation)) * (arousal * (1.0f - relaxation));
+      wTurbulent = distress * distress;
 
-        // Apply smoothed params into the live controls.
-        userNoiseScale = simParams.noiseResolution;
-        userNoiseResponsiveness = simParams.noiseResponsiveness;
-        userNoiseFade = simParams.noiseFade;
-        userSpeedScale = simParams.particleSpeed;
-        userSpeedJitter = simParams.speedRandomness;
-        userDampScale = simParams.dampingScale;
-        userDirectionality = simParams.downwardBias;
-        noisePreviewContrast = simParams.noiseMapContrast;
-      } else {
-        // When EEG control is off, fix weights to stable and leave sliders untouched.
-        wCalm = 0.0f; wFocused = 0.0f; wUnfocused = 0.0f; wStable = 1.0f;
-        activation = 0.0f;
-      }
+      float sumW = wSerene + wFlow + wActive + wTurbulent + 1e-6f;
+      wSerene /= sumW; wFlow /= sumW; wActive /= sumW; wTurbulent /= sumW;
 
+      } // end if (!artifactDetected)
     }
+
+    // Build generic state weights array for n-way blending
+    static constexpr int MAX_STATES = 5;
+    int numStates = useClinicalMode ? 5 : 4;
+    float stateWeights[MAX_STATES] = {0};
+
+    // Clamp previewState if mode changed and it's now out of range
+    if (previewState >= numStates) previewState = -1;
+
+    if (useClinicalMode) {
+      // Clinical mode: 5 states driven directly by neurofeedback scores.
+      // Apply power curve (^3) to amplify differences — without this,
+      // the 5 ratios hover near 20% each because they're correlated.
+      float s[5] = {
+        nfCalm * nfCalm * nfCalm,
+        nfFocus * nfFocus * nfFocus,
+        nfEngagement * nfEngagement * nfEngagement,
+        nfMeditation * nfMeditation * nfMeditation,
+        nfArousal * nfArousal * nfArousal,
+      };
+      float sum5 = s[0] + s[1] + s[2] + s[3] + s[4] + 1e-6f;
+      stateWeights[0] = s[0] / sum5;
+      stateWeights[1] = s[1] / sum5;
+      stateWeights[2] = s[2] / sum5;
+      stateWeights[3] = s[3] / sum5;
+      stateWeights[4] = s[4] / sum5;
+      activation = nfArousal;
+      // Map 5 clinical → 4 color weights
+      wSerene = stateWeights[0] + stateWeights[3]; // calm + meditation
+      wFlow = stateWeights[1];                      // focus
+      wActive = stateWeights[2];                    // engagement
+      wTurbulent = stateWeights[4];                 // arousal
+    } else {
+      // Original mode: 4 states from ad-hoc classification (already computed above)
+      stateWeights[0] = wSerene;
+      stateWeights[1] = wFlow;
+      stateWeights[2] = wActive;
+      stateWeights[3] = wTurbulent;
+    }
+
+    // Adaptive difficulty: adjust percentile bounds to maintain ~65% reward rate
+    if (adaptiveDifficulty && previewState < 0) {
+      // A "reward" = dominant state weight > 0.4 (clear dominance)
+      float maxW = 0.0f;
+      for (int i = 0; i < numStates; ++i) maxW = std::max(maxW, stateWeights[i]);
+      int rewarded = (maxW > 0.4f) ? 1 : 0;
+      rewardHistory[rewardHead] = rewarded;
+      rewardHead = (rewardHead + 1) % REWARD_WINDOW;
+      if (rewardCount < REWARD_WINDOW) rewardCount++;
+      // Compute rolling reward rate
+      int rewardSum = 0;
+      for (int i = 0; i < rewardCount; ++i) rewardSum += rewardHistory[i];
+      rewardRate = static_cast<float>(rewardSum) / static_cast<float>(rewardCount);
+      // Adjust every ~4 seconds (60 frames at ~15 Hz feature rate)
+      lastDifficultyAdjust += dt;
+      if (lastDifficultyAdjust > 4.0f && rewardCount >= 30) {
+        lastDifficultyAdjust = 0.0f;
+        if (rewardRate > 0.70f) {
+          // Too easy — narrow the percentile range (harder)
+          adaptiveLoPct = std::min(adaptiveLoPct + 0.02f, 0.30f);
+          adaptiveHiPct = std::max(adaptiveHiPct - 0.02f, 0.70f);
+        } else if (rewardRate < 0.60f) {
+          // Too hard — widen the percentile range (easier)
+          adaptiveLoPct = std::max(adaptiveLoPct - 0.02f, 0.02f);
+          adaptiveHiPct = std::min(adaptiveHiPct + 0.02f, 0.98f);
+        }
+      }
+    }
+
+    // Preview mode: override weights to force a single state at 100%
+    // Disabled when EEG drives controls — purely EEG-driven in that mode.
+    if (eegControlsEnabled) previewState = -1;
+    if (previewState >= 0 && previewState < numStates) {
+      for (int i = 0; i < numStates; ++i)
+        stateWeights[i] = (i == previewState) ? 1.0f : 0.0f;
+      activation = (previewState >= 2) ? 0.8f : 0.3f;
+      // Update color weights to match preview
+      if (useClinicalMode) {
+        wSerene = stateWeights[0] + stateWeights[3];
+        wFlow = stateWeights[1];
+        wActive = stateWeights[2];
+        wTurbulent = stateWeights[4];
+      } else {
+        wSerene = stateWeights[0]; wFlow = stateWeights[1];
+        wActive = stateWeights[2]; wTurbulent = stateWeights[3];
+      }
+    }
+
+    // State presets — Original (4 user-tuned) and Clinical (5 neurofeedback-derived)
+    //                              noiseRes  resp    fade    speed   rnd     damp    bias   contrast coh   micro  noiseRnd  octaves
+    ParamSet origPresets[4] = {
+      {0.4537f, 0.0224f, 0.5821f, 3.2983f, 0.4930f, 2.0522f, 0.0f, 3.714f, 0.80f, 0.00f, 0.153f,  3.0f},  // Serene
+      {1.8097f, 0.0672f, 0.4830f, 3.8707f, 0.0000f, 0.0000f, 0.0f, 3.714f, 0.90f, 0.00f, 0.153f,  2.0f},  // Flow
+      {5.2291f, 0.0448f, 3.9030f, 3.8707f, 0.7388f, 0.5970f, 0.0f, 3.714f, 0.30f, 0.20f, 0.153f,  4.0f},  // Active
+      {8.0000f, 0.0895f, 30.00f,  3.8707f, 0.7388f, 0.8955f, 0.0f, 3.714f, 0.00f, 0.50f, 4.6306f, 8.0f},  // Turbulent
+    };
+    ParamSet clinPresets[5] = {
+      {0.5f,  0.03f, 0.3f,  2.5f, 0.2f,  1.8f, 0.0f, 3.5f, 0.90f, 0.00f, 0.10f, 2.0f},  // Calm
+      {2.0f,  0.08f, 0.5f,  3.5f, 0.0f,  0.3f, 0.0f, 3.7f, 0.95f, 0.00f, 0.10f, 3.0f},  // Focus
+      {3.0f,  0.10f, 1.5f,  3.8f, 0.3f,  0.5f, 0.0f, 3.7f, 0.60f, 0.15f, 0.20f, 4.0f},  // Engagement
+      {0.3f,  0.01f, 0.1f,  1.5f, 0.1f,  2.2f, 0.0f, 3.3f, 0.95f, 0.00f, 0.05f, 2.0f},  // Meditation
+      {6.0f,  0.09f, 8.0f,  3.9f, 0.8f,  0.7f, 0.0f, 3.8f, 0.10f, 0.40f, 2.00f, 6.0f},  // Arousal
+    };
+    const ParamSet* activePresets = useClinicalMode ? clinPresets : origPresets;
+
+    if (eegControlsEnabled) {
+      // EEG mode: n-way weighted blend of presets
+      ParamSet target{0,0,0,0,0,0,0,0,0,0,0,0};
+      for (int s = 0; s < numStates; ++s) {
+        float w = stateWeights[s];
+        target.noiseResolution    += w * activePresets[s].noiseResolution;
+        target.noiseResponsiveness += w * activePresets[s].noiseResponsiveness;
+        target.noiseFade          += w * activePresets[s].noiseFade;
+        target.particleSpeed      += w * activePresets[s].particleSpeed;
+        target.speedRandomness    += w * activePresets[s].speedRandomness;
+        target.dampingScale       += w * activePresets[s].dampingScale;
+        target.downwardBias       += w * activePresets[s].downwardBias;
+        target.noiseMapContrast   += w * activePresets[s].noiseMapContrast;
+        target.coherence          += w * activePresets[s].coherence;
+        target.microAmount        += w * activePresets[s].microAmount;
+        target.noiseRandomness    += w * activePresets[s].noiseRandomness;
+        target.noiseOctaves       += w * activePresets[s].noiseOctaves;
+      }
+      auto clamp_to_range = [](float v, float minv, float maxv) {
+        float norm = (v - minv) / std::max(1e-5f, maxv - minv);
+        norm = std::clamp(norm, 0.0f, 1.0f);
+        return minv + norm * (maxv - minv);
+      };
+      auto blend_param = [](float current, float tgt) {
+        return current + 0.02f * (tgt - current);
+      };
+      simParams.noiseResolution = blend_param(simParams.noiseResolution, clamp_to_range(target.noiseResolution, noiseResMin, noiseResMax));
+      simParams.noiseResponsiveness = blend_param(simParams.noiseResponsiveness, clamp_to_range(target.noiseResponsiveness, noiseRespMin, noiseRespMax));
+      simParams.noiseFade = blend_param(simParams.noiseFade, clamp_to_range(target.noiseFade, noiseFadeMin, noiseFadeMax));
+      simParams.particleSpeed = blend_param(simParams.particleSpeed, clamp_to_range(target.particleSpeed, speedMin, speedMax));
+      simParams.speedRandomness = blend_param(simParams.speedRandomness, clamp_to_range(target.speedRandomness, speedJitterMin, speedJitterMax));
+      simParams.dampingScale = blend_param(simParams.dampingScale, clamp_to_range(target.dampingScale, dampingMin, dampingMax));
+      simParams.downwardBias = blend_param(simParams.downwardBias, clamp_to_range(target.downwardBias, biasMin, biasMax));
+      simParams.noiseMapContrast = blend_param(simParams.noiseMapContrast, clamp_to_range(target.noiseMapContrast, noiseContrastMin, noiseContrastMax));
+      simParams.coherence = blend_param(simParams.coherence, std::clamp(target.coherence, 0.0f, 1.0f));
+      simParams.microAmount = blend_param(simParams.microAmount, std::clamp(target.microAmount, 0.0f, 1.0f));
+      simParams.noiseRandomness = blend_param(simParams.noiseRandomness, clamp_to_range(target.noiseRandomness, noiseRandMin, noiseRandMax));
+      simParams.noiseOctaves = blend_param(simParams.noiseOctaves, std::clamp(target.noiseOctaves, 1.0f, 8.0f));
+
+      userNoiseScale = simParams.noiseResolution;
+      userNoiseResponsiveness = simParams.noiseResponsiveness;
+      userNoiseFade = simParams.noiseFade;
+      userSpeedScale = simParams.particleSpeed;
+      userSpeedJitter = simParams.speedRandomness;
+      userDampScale = simParams.dampingScale;
+      userDirectionality = simParams.downwardBias;
+      noisePreviewContrast = simParams.noiseMapContrast;
+      userNoiseRandomness = simParams.noiseRandomness;
+      userNoiseOctaves = std::clamp(static_cast<int>(simParams.noiseOctaves + 0.5f), 1, 8);
+    } else if (previewState != lastPreviewState && previewState >= 0 && previewState < numStates) {
+      // Preview button just clicked: snap sliders to that state's preset once
+      const ParamSet &p = activePresets[previewState];
+      userNoiseScale = p.noiseResolution;
+      userNoiseResponsiveness = p.noiseResponsiveness;
+      userNoiseFade = p.noiseFade;
+      userSpeedScale = p.particleSpeed;
+      userSpeedJitter = p.speedRandomness;
+      userDampScale = p.dampingScale;
+      userDirectionality = p.downwardBias;
+      noisePreviewContrast = p.noiseMapContrast;
+      userNoiseRandomness = p.noiseRandomness;
+      userNoiseOctaves = std::clamp(static_cast<int>(p.noiseOctaves + 0.5f), 1, 8);
+      simParams = p;
+    }
+    // else: EEG off, no new preview click — sliders stay where user put them
+    lastPreviewState = previewState;
 
     // Update color weights every frame so slider changes take effect immediately.
 #ifdef USE_OPENGL
-    app.set_color_weights(wCalm, wFocused, wStable, wUnfocused, activation, colorBoost, manualAlpha);
+    app.set_color_weights(wFlow, wActive, wSerene, wTurbulent, activation, colorBoost, manualAlpha, alphaAsymmetry, colorTime);
 #endif
 
 #ifdef USE_OPENGL
@@ -571,9 +977,6 @@ int main() {
         mode = ViewMode::Scopes;
       } else if (glfwGetKey(winKeys, GLFW_KEY_3) == GLFW_PRESS || glfwGetKey(winKeys, GLFW_KEY_D) == GLFW_PRESS) {
         mode = ViewMode::Split;
-      }
-      if (glfwGetKey(winKeys, GLFW_KEY_V) == GLFW_PRESS) {
-        visual = (visual == VisualMode::Base) ? VisualMode::River : VisualMode::Base;
       }
     }
 #endif
@@ -596,9 +999,6 @@ int main() {
     if (ImGui::Button("Scopes")) mode = ViewMode::Scopes;
     ImGui::SameLine();
     if (ImGui::Button("Split")) mode = ViewMode::Split;
-    if (ImGui::RadioButton("Base Flow", visual == VisualMode::Base)) visual = VisualMode::Base;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("River/Weather", visual == VisualMode::River)) visual = VisualMode::River;
     ImGui::Text("Alpha gain: %.2f  Beta gain: %.2f", alpha_gain, beta_gain);
     ImGui::Text("Samples in buffer: %zu", written);
     {
@@ -608,6 +1008,218 @@ int main() {
       ImGui::RadioButton("Hide noise map", &noiseToggle, 0);
       showNoiseMap = (noiseToggle == 1);
     }
+
+    ImGui::SeparatorText("Profile");
+    {
+      // Profile list selector
+      if (!profileList.empty()) {
+        const char* preview = (selectedProfileIdx >= 0 && selectedProfileIdx < static_cast<int>(profileList.size()))
+                              ? profileList[selectedProfileIdx].c_str() : "Select profile...";
+        if (ImGui::BeginCombo("##profiles", preview)) {
+          for (int i = 0; i < static_cast<int>(profileList.size()); ++i) {
+            bool isSelected = (i == selectedProfileIdx);
+            if (ImGui::Selectable(profileList[i].c_str(), isSelected)) {
+              selectedProfileIdx = i;
+              load_profile(profileList[i]);
+            }
+            if (isSelected) ImGui::SetItemDefaultFocus();
+          }
+          ImGui::EndCombo();
+        }
+      } else {
+        ImGui::TextDisabled("No saved profiles");
+      }
+      // New profile name + save
+      ImGui::InputText("Name", profileNameBuf, sizeof(profileNameBuf));
+      ImGui::SameLine();
+      if (ImGui::Button("Save")) {
+        profileName = std::string(profileNameBuf);
+        save_profile();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Refresh")) {
+        scan_profiles();
+      }
+      // Delete button
+      if (selectedProfileIdx >= 0 && selectedProfileIdx < static_cast<int>(profileList.size())) {
+        ImGui::SameLine();
+        if (ImGui::Button("Delete")) {
+          ImGui::OpenPopup("ConfirmDelete");
+        }
+        if (ImGui::BeginPopup("ConfirmDelete")) {
+          ImGui::Text("Delete \"%s\"?", profileList[selectedProfileIdx].c_str());
+          if (ImGui::Button("Yes, delete")) {
+            std::string path = profileDir + profileList[selectedProfileIdx] + ".json";
+            std::filesystem::remove(path);
+            profileStatus = "Deleted \"" + profileList[selectedProfileIdx] + "\"";
+            profileStatusTimer = 3.0f;
+            scan_profiles();
+            ImGui::CloseCurrentPopup();
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+          }
+          ImGui::EndPopup();
+        }
+      }
+      // Status message
+      if (profileStatusTimer > 0.0f) {
+        profileStatusTimer -= dt;
+        ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.5f, std::min(1.0f, profileStatusTimer)), "%s", profileStatus.c_str());
+      }
+
+    ImGui::SeparatorText("Preview State");
+    {
+      // Auto-clear preview when EEG control is enabled or mode changes
+      if (eegControlsEnabled && previewState >= 0) previewState = -1;
+      if (previewState >= numStates) previewState = -1;
+
+      const char* origLabels[] = {"Serene", "Flow", "Active", "Turbulent"};
+      ImVec4 origColors[] = {
+        ImVec4(0.10f, 0.35f, 0.80f, 1.0f),  // serene: blue
+        ImVec4(0.80f, 0.65f, 0.10f, 1.0f),  // flow: gold
+        ImVec4(0.45f, 0.20f, 0.80f, 1.0f),  // active: purple
+        ImVec4(0.80f, 0.15f, 0.25f, 1.0f),  // turbulent: red
+      };
+      const char* clinLabels[] = {"Calm", "Focus", "Engage", "Meditate", "Arousal"};
+      ImVec4 clinColors[] = {
+        ImVec4(0.20f, 0.50f, 0.85f, 1.0f),  // calm: light blue
+        ImVec4(0.85f, 0.70f, 0.10f, 1.0f),  // focus: amber
+        ImVec4(0.15f, 0.70f, 0.35f, 1.0f),  // engagement: green
+        ImVec4(0.20f, 0.15f, 0.70f, 1.0f),  // meditation: indigo
+        ImVec4(0.85f, 0.25f, 0.15f, 1.0f),  // arousal: red-orange
+      };
+      const char** stateLabels = useClinicalMode ? clinLabels : origLabels;
+      ImVec4* btnColors = useClinicalMode ? clinColors : origColors;
+
+      bool disabled = eegControlsEnabled;
+      if (disabled) ImGui::BeginDisabled();
+      for (int s = 0; s < numStates; ++s) {
+        if (s > 0) ImGui::SameLine();
+        bool isActive = (previewState == s);
+        if (isActive) {
+          ImGui::PushStyleColor(ImGuiCol_Button, btnColors[s]);
+          ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(btnColors[s].x * 1.2f, btnColors[s].y * 1.2f, btnColors[s].z * 1.2f, 1.0f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonActive, btnColors[s]);
+        } else {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(btnColors[s].x * 0.4f, btnColors[s].y * 0.4f, btnColors[s].z * 0.4f, 1.0f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(btnColors[s].x * 0.7f, btnColors[s].y * 0.7f, btnColors[s].z * 0.7f, 1.0f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonActive, btnColors[s]);
+        }
+        if (ImGui::Button(stateLabels[s])) {
+          previewState = isActive ? -1 : s;
+        }
+        ImGui::PopStyleColor(3);
+      }
+      if (previewState >= 0) {
+        ImGui::SameLine();
+        if (ImGui::Button("X")) previewState = -1;
+        if (previewState >= 0) {
+          ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "Previewing %s", stateLabels[previewState]);
+        }
+      } else if (!disabled) {
+        ImGui::TextDisabled("Uncheck EEG to preview states");
+      }
+      if (disabled) {
+        ImGui::TextDisabled("Disable \"EEG drives controls\" to preview");
+        ImGui::EndDisabled();
+      }
+    }
+
+    ImGui::SeparatorText("Brain State");
+      // Mode toggle
+      {
+        bool origMode = !useClinicalMode;
+        if (ImGui::RadioButton("Original", origMode)) useClinicalMode = false;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Clinical", useClinicalMode)) useClinicalMode = true;
+        if (useClinicalMode) {
+          ImGui::TextDisabled("Using Neurosity/clinical neurofeedback ratios");
+        } else {
+          ImGui::TextDisabled("Using original ad-hoc state mapping");
+        }
+      }
+
+      // Show clinical neurofeedback scores when in clinical mode
+      if (useClinicalMode && have_features) {
+        ImGui::Text("NF Calm: %.2f  Focus: %.2f", nfCalm, nfFocus);
+        ImGui::Text("NF Engagement: %.2f  Meditation: %.2f", nfEngagement, nfMeditation);
+        ImGui::Text("NF Arousal: %.2f", nfArousal);
+      }
+
+      // Calibration status / state display
+      if (calState != CalState::Done) {
+        float progress = static_cast<float>(calFrames) / static_cast<float>(calMinFrames);
+        ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.3f, 1.0f), "Learning your signal ranges...");
+        ImGui::ProgressBar(std::min(progress, 1.0f), ImVec2(-1, 18));
+        ImGui::TextDisabled("Just wear the headset normally (%d/%d)", calFrames, calMinFrames);
+      } else {
+        const char* origStateNames[] = {"Serene", "Flow", "Active", "Turbulent"};
+        ImVec4 origStateColors[] = {
+            ImVec4(0.10f, 0.45f, 1.00f, 1.0f),  // Serene: blue
+            ImVec4(1.00f, 0.85f, 0.25f, 1.0f),  // Flow: gold
+            ImVec4(0.55f, 0.30f, 1.00f, 1.0f),  // Active: purple
+            ImVec4(1.00f, 0.20f, 0.35f, 1.0f),  // Turbulent: red
+        };
+        const char* clinStateNames[] = {"Calm", "Focus", "Engagement", "Meditation", "Arousal"};
+        ImVec4 clinStateColors[] = {
+            ImVec4(0.30f, 0.60f, 1.00f, 1.0f),  // Calm: light blue
+            ImVec4(1.00f, 0.85f, 0.20f, 1.0f),  // Focus: amber
+            ImVec4(0.20f, 0.85f, 0.40f, 1.0f),  // Engagement: green
+            ImVec4(0.30f, 0.20f, 0.85f, 1.0f),  // Meditation: indigo
+            ImVec4(1.00f, 0.35f, 0.20f, 1.0f),  // Arousal: red-orange
+        };
+        const char** dispNames = useClinicalMode ? clinStateNames : origStateNames;
+        ImVec4* dispColors = useClinicalMode ? clinStateColors : origStateColors;
+        int dispCount = numStates;
+
+        int dominant = 0;
+        for (int i = 1; i < dispCount; ++i) {
+            if (stateWeights[i] > stateWeights[dominant]) dominant = i;
+        }
+
+        ImGui::PushStyleColor(ImGuiCol_Text, dispColors[dominant]);
+        ImGui::Text("State: %s (%.0f%%)", dispNames[dominant], stateWeights[dominant] * 100.0f);
+        ImGui::PopStyleColor();
+
+        for (int i = 0; i < dispCount; ++i) {
+            char barLabel[64];
+            snprintf(barLabel, sizeof(barLabel), "%s %.0f%%", dispNames[i], stateWeights[i] * 100.0f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, dispColors[i]);
+            ImGui::ProgressBar(stateWeights[i], ImVec2(-1, 14), barLabel);
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::Text("Valence: %.2f %s", alphaAsymmetry,
+            alphaAsymmetry > 0.1f ? "(warm/approach)" :
+            alphaAsymmetry < -0.1f ? "(cool/withdraw)" : "(neutral)");
+
+        // Artifact rejection stats
+        ImGui::TextDisabled("Artifacts: %.1f%% rejected (%d/%d)",
+            artifactRejectionRate * 100.0f, artifactFramesRejected, artifactFramesTotal);
+
+        // Adaptive difficulty toggle
+        ImGui::Checkbox("Adaptive Difficulty", &adaptiveDifficulty);
+        if (adaptiveDifficulty) {
+          ImGui::SameLine();
+          ImGui::TextDisabled("P%.0f-P%.0f | reward %.0f%%",
+              adaptiveLoPct * 100.0f, adaptiveHiPct * 100.0f, rewardRate * 100.0f);
+        }
+
+        ImGui::TextDisabled("Calibrated on %d frames", calFrames);
+        if (ImGui::Button("Recalibrate")) {
+          calState = CalState::Collecting;
+          calFrames = 0;
+          baselineReady = false;
+          calSum = {0,0,0,0,0}; calSq = {0,0,0,0,0};
+          pctCalm.reset(); pctFocus.reset(); pctInst.reset(); pctAct.reset();
+          pctNfCalm.reset(); pctNfFocus.reset(); pctNfEng.reset(); pctNfMed.reset(); pctNfArousal.reset();
+          lastSaveFrames = 0;
+        }
+      }
+    }
+
     ImGui::SeparatorText("Particle Controls");
     auto slider_with_range = [&](const char *label, float &value, float &minV, float &maxV, const char *fmt) {
       ImGui::PushID(label);
@@ -727,6 +1339,31 @@ int main() {
     }
 #endif
 
+    // Compute color region centers and radii from brain state weights.
+    // 4 regions anchored at compass positions, drifting with slow noise + EEG.
+    RegionInfo regions{};
+    {
+      // Base positions: serene=left, flow=top, active=right, turbulent=bottom
+      float baseCx[4] = {-0.5f,  0.0f,  0.5f,  0.0f};
+      float baseCy[4] = { 0.0f,  0.5f,  0.0f, -0.5f};
+      // Slow drift from noise field so regions wander organically
+      float driftScale = 0.3f;
+      for (int r = 0; r < 4; ++r) {
+        float driftX = (fbm_noise3(baseCx[r] * 2.0f + static_cast<float>(r) * 10.0f,
+                                   baseCy[r] * 2.0f, colorTime * 0.15f) - 0.5f) * driftScale;
+        float driftY = (fbm_noise3(baseCx[r] * 2.0f,
+                                   baseCy[r] * 2.0f + static_cast<float>(r) * 10.0f, colorTime * 0.15f + 50.0f) - 0.5f) * driftScale;
+        regions.cx[r] = std::clamp(baseCx[r] + driftX, -0.9f, 0.9f);
+        regions.cy[r] = std::clamp(baseCy[r] + driftY, -0.9f, 0.9f);
+      }
+      // Radius proportional to state weight: dominant state covers more area
+      float weights[4] = {wSerene, wFlow, wActive, wTurbulent};
+      float baseRadius = 0.6f;
+      for (int r = 0; r < 4; ++r) {
+        regions.radius[r] = baseRadius * (0.3f + 1.4f * weights[r]); // range ~0.18 to ~1.02
+      }
+    }
+
 #ifdef USE_CUDA
     bool gpu_ok = !forceCpu && (!river_mode || useGpuRiverPoints);
 
@@ -745,12 +1382,13 @@ int main() {
       }
     }
     if (gpu_ok) {
-      float coherence = std::clamp(0.60f * wFocused + 0.50f * wStable + 0.35f * wCalm - 0.80f * wUnfocused, 0.0f, 1.0f);
-      float microAmt = std::clamp(0.80f * wUnfocused + 0.40f * instability, 0.0f, 1.0f);
+      float coherence = std::clamp(simParams.coherence, 0.0f, 1.0f);
+      float microAmt = std::clamp(simParams.microAmount, 0.0f, 1.0f);
       update_particles_gpu(mappedPos, d_vel, particleCount, dt, alpha_gain, beta_gain,
                            river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
-                           noiseTime, coherence, microAmt, userNoiseOctaves, d_respawn);
+                           noiseTime, coherence, microAmt, userNoiseOctaves, d_respawn,
+                           regions);
       cudaError_t err = cudaPeekAtLastError();
       if (err != cudaSuccess) {
         std::cerr << "CUDA particle update error: " << cudaGetErrorString(err)
@@ -830,12 +1468,13 @@ int main() {
     }
     if (!gpu_ok) {
 #endif
-      float coherence = std::clamp(0.60f * wFocused + 0.50f * wStable + 0.35f * wCalm - 0.80f * wUnfocused, 0.0f, 1.0f);
-      float microAmt = std::clamp(0.80f * wUnfocused + 0.40f * instability, 0.0f, 1.0f);
+      float coherence = std::clamp(simParams.coherence, 0.0f, 1.0f);
+      float microAmt = std::clamp(simParams.microAmount, 0.0f, 1.0f);
       update_particles_cpu(positions, velocities, dt, alpha_gain, beta_gain,
                            river_mode, speedScale, dampScale, noiseScale,
                            noiseRandomness, directionality, noiseResponsiveness,
-                           noiseTime, coherence, microAmt, userNoiseOctaves);
+                           noiseTime, coherence, microAmt, userNoiseOctaves,
+                           nullptr, regions);
 #ifdef USE_OPENGL
       if (useGpuTrails && app.history_buffer()) {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, app.history_buffer());
@@ -896,7 +1535,7 @@ int main() {
         float intensity = (static_cast<float>(b) + 0.5f) / static_cast<float>(bins);
         // Apply noise map contrast to background for visibility.
         intensity = std::clamp((intensity - 0.5f) * noisePreviewContrast + 0.5f, 0.0f, 1.0f);
-        float alpha = 0.14f + 0.22f * intensity;
+        float alpha = 0.35f + 0.45f * intensity;
         app.draw_overlay(buckets[b].size(), buckets[b].data(), intensity, intensity, intensity, alpha);
       }
     }

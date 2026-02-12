@@ -9,7 +9,8 @@ void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
                           float noiseResponsiveness, float noiseTime,
                           float coherence, float microAmount,
                           int noiseOctaves,
-                          unsigned char *respawnFlags) {
+                          unsigned char *respawnFlags,
+                          RegionInfo regions) {
   auto value_noise = [](float x, float y, float z) {
     auto frac = [](float v) { return v - floorf(v); };
     auto hash = [&](float xi, float yi, float zi) {
@@ -109,13 +110,24 @@ void update_particles_cpu(std::vector<Vec3> &pos, std::vector<Vec3> &vel,
     vel[i].z = 0.0f;
     pos[i].x += vel[i].x * dt;
     pos[i].y += vel[i].y * dt;
-    pos[i].z = 0.0f;
+    // pos[i].z carries color seed — don't clear it during normal movement
     // Respawn off-screen particles at random positions.
     if (pos[i].x > 1.05f || pos[i].x < -1.05f || pos[i].y > 1.05f || pos[i].y < -1.05f) {
       float r1 = fmodf(fabsf(sinf((static_cast<float>(i) + t_accum) * 12.9898f) * 43758.5453f), 1.0f);
       float r2 = fmodf(fabsf(sinf((static_cast<float>(i) + 1.0f + t_accum) * 78.233f) * 24634.6345f), 1.0f);
       pos[i].x = r1 * 2.0f - 1.0f;
       pos[i].y = r2 * 2.0f - 1.0f;
+      // Assign to nearest/strongest color region
+      float bestScore = -1e10f;
+      int bestRegion = 0;
+      for (int r = 0; r < 4; ++r) {
+        float dx = pos[i].x - regions.cx[r];
+        float dy = pos[i].y - regions.cy[r];
+        float d = sqrtf(dx * dx + dy * dy);
+        float score = regions.radius[r] - d;  // positive = inside region
+        if (score > bestScore) { bestScore = score; bestRegion = r; }
+      }
+      pos[i].z = static_cast<float>(bestRegion) * 0.25f;
       vel[i] = {0.0f, 0.0f, 0.0f};
       if (respawnFlags) respawnFlags[i] = 1;
     } else {
@@ -181,7 +193,8 @@ __global__ void particle_step(Vec3 *pos, Vec3 *vel, int count, float dt,
                               float turnGain, float noiseTime,
                               float coherence, float microAmount,
                               int noiseOctaves,
-                              unsigned char *respawnFlags) {
+                              unsigned char *respawnFlags,
+                              RegionInfo regions) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   Vec3 p = pos[i];
@@ -232,13 +245,24 @@ __global__ void particle_step(Vec3 *pos, Vec3 *vel, int count, float dt,
   v.z = 0.0f;
   p.x += v.x * dt;
   p.y += v.y * dt;
-  p.z = 0.0f;
+  // p.z carries color seed — don't clear it during normal movement
   bool respawn = (p.x > 1.05f || p.x < -1.05f || p.y > 1.05f || p.y < -1.05f);
   if (respawn) {
     float r1 = d_frac(sinf((static_cast<float>(i) + noiseTime) * 12.9898f) * 43758.5453f);
     float r2 = d_frac(sinf((static_cast<float>(i) + 1.0f + noiseTime) * 78.233f) * 24634.6345f);
     p.x = r1 * 2.0f - 1.0f;
     p.y = r2 * 2.0f - 1.0f;
+    // Assign to nearest/strongest color region
+    float bestScore = -1e10f;
+    int bestRegion = 0;
+    for (int r = 0; r < 4; ++r) {
+      float dx = p.x - regions.cx[r];
+      float dy = p.y - regions.cy[r];
+      float d = sqrtf(dx * dx + dy * dy);
+      float score = regions.radius[r] - d;
+      if (score > bestScore) { bestScore = score; bestRegion = r; }
+    }
+    p.z = static_cast<float>(bestRegion) * 0.25f;
     v.x = 0.0f;
     v.y = 0.0f;
     v.z = 0.0f;
@@ -256,6 +280,7 @@ void update_particles_gpu(Vec3 *d_pos, Vec3 *d_vel, int count, float dt,
                           float coherence, float microAmount,
                           int noiseOctaves,
                           unsigned char *respawnFlags,
+                          RegionInfo regions,
                           cudaStream_t stream) {
   const float visc = fminf(0.99f, fmaxf(0.0f, dampScale));
   const float accelBase =
@@ -272,7 +297,7 @@ void update_particles_gpu(Vec3 *d_pos, Vec3 *d_vel, int count, float dt,
                                                 randomness, biasY, turnGain,
                                                 noiseTime, coherence, microAmount,
                                                 noiseOctaves,
-                                                respawnFlags);
+                                                respawnFlags, regions);
 }
 
 __global__ void write_history_kernel(const Vec3 *pos, float4 *hist, HistoryConfig cfg,

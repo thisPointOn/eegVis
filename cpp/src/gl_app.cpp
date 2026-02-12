@@ -10,45 +10,74 @@
 namespace {
 const char *vs_src = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
+out vec3 vWorldPos;
 void main() {
+  vWorldPos = aPos;
   gl_Position = vec4(aPos, 1.0);
   gl_PointSize = 2.0;
 })";
 
 const char *fs_src = R"(#version 330 core
+in vec3 vWorldPos;
 uniform vec4 uColor;
 uniform vec4 uWeights;    // calm, focused, stable, unfocused
 uniform float uActivation;
 uniform float uColorBoost;
 uniform float uAlphaScale;
+uniform float uAsymmetry;
+uniform float uTime;
 out vec4 FragColor;
+
+// Hash functions for spatial noise
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float hash3(vec3 p) {
+  return fract(sin(dot(p, vec3(17.0, 59.0, 113.0))) * 43758.5453);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 void main() {
-  vec3 calmColor      = vec3(0.10, 0.45, 1.00);
-  vec3 focusedColor   = vec3(1.00, 0.85, 0.25);
-  vec3 stableColor    = vec3(0.55, 0.30, 1.00);
-  vec3 unfocusedColor = vec3(1.00, 0.20, 0.35);
-  float wsum = uWeights.x + uWeights.y + uWeights.z + uWeights.w;
-  vec4 w = (wsum > 1e-4) ? uWeights : vec4(0.0, 0.0, 1.0, 0.0); // default to stable if unset
-  vec3 base = w.x * calmColor +
-              w.y * focusedColor +
-              w.z * stableColor +
-              w.w * unfocusedColor;
-  float a = w.x, b = w.y, c = w.z, d = w.w;
-  float max1 = a, max2 = b;
-  if (max2 > max1) { float t = max1; max1 = max2; max2 = t; }
-  if (c > max1) { max2 = max1; max1 = c; }
-  else if (c > max2) { max2 = c; }
-  if (d > max1) { max2 = max1; max1 = d; }
-  else if (d > max2) { max2 = d; }
-  float wMax = max1;
-  float w2 = max2;
-  float confidence = clamp((wMax - w2) / 0.3, 0.0, 1.0);
+  // 4 region colors matching brain states
+  vec3 regionColors[4] = vec3[4](
+    vec3(0.15, 0.50, 1.00),   // serene: vivid blue
+    vec3(1.00, 0.82, 0.20),   // flow: warm gold
+    vec3(0.60, 0.25, 1.00),   // active: electric purple
+    vec3(1.00, 0.18, 0.30)    // turbulent: hot red
+  );
+
+  // Region index encoded in z: 0.0, 0.25, 0.5, 0.75
+  int region = clamp(int(round(vWorldPos.z * 4.0)), 0, 3);
+  vec3 base = regionColors[region];
+
+  // Subtle variation within a region so it's not flat
+  float t = uTime * 0.15;
+  float n = vnoise(vWorldPos.xy * 5.0 + vec2(t, vWorldPos.z * 30.0));
+  base += (n - 0.5) * 0.08;
+
+  // Keep colors vivid
   float l = dot(base, vec3(0.2126, 0.7152, 0.0722));
-  vec3 gray = vec3(l);
-  vec3 color = mix(gray, base, mix(0.15, 1.0, confidence));
-  color *= mix(0.35, 1.0, uActivation);
-  float n = fract(sin(dot(gl_FragCoord.xy ,vec2(12.9898,78.233))) * 43758.5453);
-  color += (n - 0.5) * 0.08 * w.w;
+  vec3 color = mix(vec3(l), base, 0.95);
+
+  color *= mix(0.5, 1.0, uActivation);
+
+  // Asymmetry warm/cool shift
+  float asym = clamp(uAsymmetry, -1.0, 1.0);
+  color += mix(vec3(-0.10, 0.05, 0.15), vec3(0.15, 0.05, -0.10), asym * 0.5 + 0.5) * abs(asym);
+
+  // Subtle dither
+  float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  color += (dither - 0.5) * 0.02;
+
   color *= uColor.rgb;
   color *= uColorBoost;
   FragColor = vec4(color, uColor.a * uAlphaScale);
@@ -62,6 +91,7 @@ uniform int uHead;
 uniform int uK;
 uniform vec4 uColor;
 flat out vec4 vColor;
+flat out vec3 vWorldPos;
 void main() {
   int segCount = uK - 1;
   int instance = gl_InstanceID;
@@ -72,44 +102,62 @@ void main() {
   vec3 p0 = historyPos[particle * uK + idx0].xyz;
   vec3 p1 = historyPos[particle * uK + idx1].xyz;
   vec3 pos = (gl_VertexID == 0) ? p0 : p1;
+  vWorldPos = p0;  // use head position for consistent trail color
   vColor = uColor * vec4(1.0, 1.0, 1.0, 1.0 - float(seg) / float(max(segCount, 1)));
   gl_Position = vec4(pos, 1.0);
 })";
 
 const char *trail_fs = R"(#version 430 core
 flat in vec4 vColor;
+flat in vec3 vWorldPos;
 uniform vec4 uWeights;    // calm, focused, stable, unfocused
 uniform float uActivation;
 uniform float uColorBoost;
 uniform float uAlphaScale;
+uniform float uAsymmetry;
+uniform float uTime;
 out vec4 FragColor;
+
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 void main() {
-  vec3 calmColor      = vec3(0.10, 0.45, 1.00);
-  vec3 focusedColor   = vec3(1.00, 0.85, 0.25);
-  vec3 stableColor    = vec3(0.55, 0.30, 1.00);
-  vec3 unfocusedColor = vec3(1.00, 0.20, 0.35);
-  float wsum = uWeights.x + uWeights.y + uWeights.z + uWeights.w;
-  vec4 w = (wsum > 1e-4) ? uWeights : vec4(0.0, 0.0, 1.0, 0.0); // default stable tint
-  vec3 base = w.x * calmColor +
-              w.y * focusedColor +
-              w.z * stableColor +
-              w.w * unfocusedColor;
-  float a = w.x, b = w.y, c = w.z, d = w.w;
-  float max1 = a, max2 = b;
-  if (max2 > max1) { float t = max1; max1 = max2; max2 = t; }
-  if (c > max1) { max2 = max1; max1 = c; }
-  else if (c > max2) { max2 = c; }
-  if (d > max1) { max2 = max1; max1 = d; }
-  else if (d > max2) { max2 = d; }
-  float wMax = max1;
-  float w2 = max2;
-  float confidence = clamp((wMax - w2) / 0.3, 0.0, 1.0);
+  vec3 regionColors[4] = vec3[4](
+    vec3(0.15, 0.50, 1.00),
+    vec3(1.00, 0.82, 0.20),
+    vec3(0.60, 0.25, 1.00),
+    vec3(1.00, 0.18, 0.30)
+  );
+
+  int region = clamp(int(round(vWorldPos.z * 4.0)), 0, 3);
+  vec3 base = regionColors[region];
+
+  float t = uTime * 0.15;
+  float n = vnoise(vWorldPos.xy * 5.0 + vec2(t, vWorldPos.z * 30.0));
+  base += (n - 0.5) * 0.08;
+
   float l = dot(base, vec3(0.2126, 0.7152, 0.0722));
-  vec3 gray = vec3(l);
-  vec3 color = mix(gray, base, mix(0.15, 1.0, confidence));
-  color *= mix(0.35, 1.0, uActivation);
-  float n = fract(sin(dot(gl_FragCoord.xy ,vec2(12.9898,78.233))) * 43758.5453);
-  color += (n - 0.5) * 0.08 * uWeights.w;
+  vec3 color = mix(vec3(l), base, 0.95);
+
+  color *= mix(0.5, 1.0, uActivation);
+
+  float asym = clamp(uAsymmetry, -1.0, 1.0);
+  color += mix(vec3(-0.10, 0.05, 0.15), vec3(0.15, 0.05, -0.10), asym * 0.5 + 0.5) * abs(asym);
+
+  float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+  color += (dither - 0.5) * 0.02;
+
   color *= vColor.rgb;
   color *= uColorBoost;
   FragColor = vec4(color, vColor.a * uAlphaScale);
@@ -216,11 +264,15 @@ void GLApp::init_gl(int width, int height) {
   activation_loc_ = glGetUniformLocation(prog_, "uActivation");
   colorboost_loc_ = glGetUniformLocation(prog_, "uColorBoost");
   alpha_loc_ = glGetUniformLocation(prog_, "uAlphaScale");
+  asymmetry_loc_ = glGetUniformLocation(prog_, "uAsymmetry");
   // trail shader alpha uses per-vertex alpha scaled separately
   trail_weights_loc_ = glGetUniformLocation(trail_prog_, "uWeights");
   trail_activation_loc_ = glGetUniformLocation(trail_prog_, "uActivation");
   trail_colorboost_loc_ = glGetUniformLocation(trail_prog_, "uColorBoost");
   trail_alpha_loc_ = glGetUniformLocation(trail_prog_, "uAlphaScale");
+  trail_asymmetry_loc_ = glGetUniformLocation(trail_prog_, "uAsymmetry");
+  time_loc_ = glGetUniformLocation(prog_, "uTime");
+  trail_time_loc_ = glGetUniformLocation(trail_prog_, "uTime");
   glGenBuffers(1, &history_ssbo_);
 }
 
@@ -268,6 +320,8 @@ void GLApp::draw(size_t count, const Vec3 *cpuData,
     if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
     if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
     if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
+    if (asymmetry_loc_ >= 0) glUniform1f(asymmetry_loc_, asymmetry_);
+    if (time_loc_ >= 0) glUniform1f(time_loc_, time_);
     glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
   }
 }
@@ -288,6 +342,8 @@ void GLApp::draw_overlay(size_t count, const Vec3 *cpuData,
   if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
   if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
   if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
+  if (asymmetry_loc_ >= 0) glUniform1f(asymmetry_loc_, asymmetry_);
+  if (time_loc_ >= 0) glUniform1f(time_loc_, time_);
   glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
 }
 
@@ -307,6 +363,8 @@ void GLApp::draw_lines(size_t count, const Vec3 *cpuData, float width,
     if (activation_loc_ >= 0) glUniform1f(activation_loc_, activation_);
     if (colorboost_loc_ >= 0) glUniform1f(colorboost_loc_, colorBoost_);
     if (alpha_loc_ >= 0) glUniform1f(alpha_loc_, alphaScale_);
+    if (asymmetry_loc_ >= 0) glUniform1f(asymmetry_loc_, asymmetry_);
+    if (time_loc_ >= 0) glUniform1f(time_loc_, time_);
     glLineWidth(width);
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(count));
   }
@@ -328,12 +386,15 @@ void GLApp::draw_trails_instanced(size_t particleCount, int historyLen, int head
   if (trail_activation_loc_ >= 0) glUniform1f(trail_activation_loc_, activation_);
   if (trail_colorboost_loc_ >= 0) glUniform1f(trail_colorboost_loc_, colorBoost_);
   if (trail_alpha_loc_ >= 0) glUniform1f(trail_alpha_loc_, alphaScale_);
+  if (trail_asymmetry_loc_ >= 0) glUniform1f(trail_asymmetry_loc_, asymmetry_);
+  if (trail_time_loc_ >= 0) glUniform1f(trail_time_loc_, time_);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, history_ssbo_);
   glDrawArraysInstanced(GL_LINES, 0, 2, static_cast<GLsizei>(instances));
 }
 
 void GLApp::set_color_weights(float wCalm, float wFocused, float wStable, float wUnfocused,
-                              float activation, float colorBoost, float alphaScale) {
+                              float activation, float colorBoost, float alphaScale,
+                              float asymmetry, float time) {
   wCalm_ = wCalm;
   wFocused_ = wFocused;
   wStable_ = wStable;
@@ -341,5 +402,7 @@ void GLApp::set_color_weights(float wCalm, float wFocused, float wStable, float 
   activation_ = activation;
   colorBoost_ = colorBoost;
   alphaScale_ = alphaScale;
+  asymmetry_ = asymmetry;
+  time_ = time;
 }
 #endif

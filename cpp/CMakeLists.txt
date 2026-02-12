@@ -59,6 +59,9 @@ if (Threads_FOUND)
   target_link_libraries(crown_viz PRIVATE Threads::Threads)
 endif()
 
+# std::filesystem (needed on older GCC/Clang)
+target_link_libraries(crown_viz PRIVATE stdc++fs)
+
 if (ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
   enable_language(CUDA)
