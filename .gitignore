@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+build/
+cpp/build/
+dist/
+out/
+
+# Credentials
+creds
+
+# Environment
+.env
+.env.*
+set-env.sh
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+npm-debug.log*
