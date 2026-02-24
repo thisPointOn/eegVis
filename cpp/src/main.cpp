@@ -75,13 +75,18 @@ float fbm_noise3(float x, float y, float z, int octaves = 4) {
 #include <cuda_gl_interop.h>
 #endif
 
-// Rolling percentile buffer for robust normalization (replaces min/max).
+// Percentile buffer: collects data during calibration, then freezes a fixed
+// baseline range.  After freeze(), normalize() maps against the locked bounds
+// so real-time deviations show up instantly.
 struct PercentileBuffer {
   std::vector<float> data;
   int head = 0;
   int count = 0;
   int capacity;
-  PercentileBuffer(int cap = 300) : data(cap, 0.0f), capacity(cap) {}
+  bool frozen = false;
+  float frozenLo = 0.0f;
+  float frozenHi = 1.0f;
+  PercentileBuffer(int cap = 3000) : data(cap, 0.0f), capacity(cap) {}
   void push(float v) {
     data[head] = v;
     head = (head + 1) % capacity;
@@ -94,14 +99,27 @@ struct PercentileBuffer {
     int idx = std::clamp(static_cast<int>(p * static_cast<float>(count - 1) + 0.5f), 0, count - 1);
     return sorted[idx];
   }
+  // Lock the P5/P95 range from calibration data — all future normalize()
+  // calls use these fixed bounds for instant responsiveness.
+  void freeze(float lo_pct = 0.05f, float hi_pct = 0.95f) {
+    if (count >= 10) {
+      frozenLo = percentile(lo_pct);
+      frozenHi = percentile(hi_pct);
+      if (frozenHi - frozenLo < 1e-6f) frozenHi = frozenLo + 1.0f;
+      frozen = true;
+    }
+  }
   float normalize(float v, float lo_pct = 0.05f, float hi_pct = 0.95f) const {
-    if (count < 10) return 0.5f;  // not enough data yet
+    if (frozen) {
+      return std::clamp((v - frozenLo) / (frozenHi - frozenLo), 0.0f, 1.0f);
+    }
+    if (count < 10) return 0.5f;
     float p_lo = percentile(lo_pct);
     float p_hi = percentile(hi_pct);
     if (p_hi - p_lo < 1e-6f) return 0.5f;
     return std::clamp((v - p_lo) / (p_hi - p_lo), 0.0f, 1.0f);
   }
-  void reset() { head = 0; count = 0; }
+  void reset() { head = 0; count = 0; frozen = false; }
 };
 
 int main() {
@@ -123,7 +141,7 @@ int main() {
   std::vector<float> scope_latest;
   float userSpeedScale = 3.3f;
   float userSpeedMin = 0.5f;
-  float userSpeedMax = 2.976f;
+  float userSpeedMax = 2.0f;
   float userSpeedJitter = 0.493f;
   float userDampScale = 2.05f;
   float userNoiseScale = 2.105f;
@@ -251,7 +269,7 @@ int main() {
   float red_noise = 0.0f;
   // Smoothed EEG-derived controls.
   auto smooth_val = [](float prev, float x) {
-    return prev + 0.15f * (x - prev);
+    return prev + 0.08f * (x - prev);
   };
   float calm = 0.0f, focus = 0.0f, instability = 0.0f, activation = 0.0f;
   // Clinical neurofeedback scores (alternative mode)
@@ -306,8 +324,10 @@ int main() {
   int lastSaveFrames = 0;            // for periodic auto-save
 
   // Percentile-based normalization buffers (rolling ~20s window)
-  PercentileBuffer pctCalm(300), pctFocus(300), pctInst(300), pctAct(300);
-  PercentileBuffer pctNfCalm(300), pctNfFocus(300), pctNfEng(300), pctNfMed(300), pctNfArousal(300);
+  // Large buffers (~3+ min at ~4 Hz) so normalization adapts slowly and
+  // preserves real signal dynamics instead of collapsing everything to 0.5.
+  PercentileBuffer pctCalm(3000), pctFocus(3000), pctInst(3000), pctAct(3000);
+  PercentileBuffer pctNfCalm(3000), pctNfFocus(3000), pctNfEng(3000), pctNfMed(3000), pctNfArousal(3000);
 
   // Artifact rejection stats
   int artifactFramesRejected = 0;
@@ -335,6 +355,8 @@ int main() {
   std::vector<std::string> profileList;
   int selectedProfileIdx = -1;
   std::string profileStatus;       // status message shown in UI
+  bool profileDirty = false;       // true after recalibration; gates Save for existing profiles
+  bool profileExists = false;      // true if current profile was loaded from disk
   float profileStatusTimer = 0.0f; // seconds remaining to show status
   {
     const char* home = std::getenv("HOME");
@@ -372,6 +394,20 @@ int main() {
     j["adaptiveDifficulty"] = adaptiveDifficulty;
     j["adaptiveLoPct"] = adaptiveLoPct;
     j["adaptiveHiPct"] = adaptiveHiPct;
+    // Save frozen baseline ranges so they persist across sessions
+    j["frozenOrig"] = {
+      {pctCalm.frozenLo, pctCalm.frozenHi},
+      {pctFocus.frozenLo, pctFocus.frozenHi},
+      {pctInst.frozenLo, pctInst.frozenHi},
+      {pctAct.frozenLo, pctAct.frozenHi}
+    };
+    j["frozenNf"] = {
+      {pctNfCalm.frozenLo, pctNfCalm.frozenHi},
+      {pctNfFocus.frozenLo, pctNfFocus.frozenHi},
+      {pctNfEng.frozenLo, pctNfEng.frozenHi},
+      {pctNfMed.frozenLo, pctNfMed.frozenHi},
+      {pctNfArousal.frozenLo, pctNfArousal.frozenHi}
+    };
     std::ofstream f(profileDir + profileName + ".json");
     if (f) {
       f << j.dump(2);
@@ -425,6 +461,27 @@ int main() {
     adaptiveDifficulty = j.value("adaptiveDifficulty", false);
     adaptiveLoPct = j.value("adaptiveLoPct", 0.05f);
     adaptiveHiPct = j.value("adaptiveHiPct", 0.95f);
+    // Restore frozen baseline ranges from saved profile
+    auto restoreFrozen = [](PercentileBuffer &buf, const nlohmann::json &arr) {
+      if (arr.size() >= 2) {
+        buf.frozenLo = arr[0];
+        buf.frozenHi = arr[1];
+        if (buf.frozenHi - buf.frozenLo > 1e-6f) buf.frozen = true;
+      }
+    };
+    if (j.contains("frozenOrig") && j["frozenOrig"].size() >= 4) {
+      restoreFrozen(pctCalm, j["frozenOrig"][0]);
+      restoreFrozen(pctFocus, j["frozenOrig"][1]);
+      restoreFrozen(pctInst, j["frozenOrig"][2]);
+      restoreFrozen(pctAct, j["frozenOrig"][3]);
+    }
+    if (j.contains("frozenNf") && j["frozenNf"].size() >= 5) {
+      restoreFrozen(pctNfCalm, j["frozenNf"][0]);
+      restoreFrozen(pctNfFocus, j["frozenNf"][1]);
+      restoreFrozen(pctNfEng, j["frozenNf"][2]);
+      restoreFrozen(pctNfMed, j["frozenNf"][3]);
+      restoreFrozen(pctNfArousal, j["frozenNf"][4]);
+    }
     if (calFrames >= calMinFrames) {
       calState = CalState::Done;
       baselineReady = true;
@@ -433,6 +490,8 @@ int main() {
       baselineReady = false;
     }
     lastSaveFrames = calFrames;
+    profileExists = true;
+    profileDirty = false;  // just loaded — no changes yet
     scan_profiles(); // update selected index
     profileStatus = "Loaded \"" + profileName + "\" (" + std::to_string(calFrames) + " frames)";
     profileStatusTimer = 3.0f;
@@ -659,7 +718,7 @@ int main() {
         std::cout << "\nPassive calibration ready (" << calFrames << " frames)." << std::endl;
       }
 
-      const float ema = 0.7f;
+      const float ema = 0.8f;
       smooth.theta = ema * smooth.theta + (1.0f - ema) * bp.theta;
       smooth.alpha = ema * smooth.alpha + (1.0f - ema) * bp.alpha;
       smooth.smr   = ema * smooth.smr   + (1.0f - ema) * bp.smr;
@@ -682,9 +741,22 @@ int main() {
             std::sqrt(std::max(0.0f, calSq.gamma / n - calmMean.gamma * calmMean.gamma))};
         if (!baselineReady) {
           baselineReady = true;
+          // Freeze percentile bounds from calibration data — all future
+          // normalization uses these fixed ranges for instant responsiveness.
+          pctCalm.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctFocus.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctInst.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctAct.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctNfCalm.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctNfFocus.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctNfEng.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctNfMed.freeze(adaptiveLoPct, adaptiveHiPct);
+          pctNfArousal.freeze(adaptiveLoPct, adaptiveHiPct);
+          std::cout << "Baseline frozen — deviations now map instantly." << std::endl;
+          profileDirty = true;
           save_profile();
         }
-        if (calFrames - lastSaveFrames >= 300) {
+        if (profileDirty && calFrames - lastSaveFrames >= 300) {
           save_profile();
           lastSaveFrames = calFrames;
         }
@@ -1032,9 +1104,19 @@ int main() {
       // New profile name + save
       ImGui::InputText("Name", profileNameBuf, sizeof(profileNameBuf));
       ImGui::SameLine();
-      if (ImGui::Button("Save")) {
-        profileName = std::string(profileNameBuf);
-        save_profile();
+      {
+        // For existing profiles, only allow save after recalibration.
+        // New profile names can always be saved.
+        bool isNewName = (std::string(profileNameBuf) != profileName) || !profileExists;
+        bool canSave = isNewName || profileDirty;
+        if (!canSave) ImGui::BeginDisabled();
+        if (ImGui::Button("Save")) {
+          profileName = std::string(profileNameBuf);
+          profileDirty = false;
+          profileExists = true;
+          save_profile();
+        }
+        if (!canSave) ImGui::EndDisabled();
       }
       ImGui::SameLine();
       if (ImGui::Button("Refresh")) {
@@ -1173,15 +1255,6 @@ int main() {
         const char** dispNames = useClinicalMode ? clinStateNames : origStateNames;
         ImVec4* dispColors = useClinicalMode ? clinStateColors : origStateColors;
         int dispCount = numStates;
-
-        int dominant = 0;
-        for (int i = 1; i < dispCount; ++i) {
-            if (stateWeights[i] > stateWeights[dominant]) dominant = i;
-        }
-
-        ImGui::PushStyleColor(ImGuiCol_Text, dispColors[dominant]);
-        ImGui::Text("State: %s (%.0f%%)", dispNames[dominant], stateWeights[dominant] * 100.0f);
-        ImGui::PopStyleColor();
 
         for (int i = 0; i < dispCount; ++i) {
             char barLabel[64];
